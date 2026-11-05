@@ -5,7 +5,7 @@ from fastapi.responses import PlainTextResponse
 import time
 from datetime import datetime, timezone, timedelta
 from ..db import supabase
-from ..utils import new_id, now_iso, unpack_data
+from ..utils import new_id, now_iso, unpack_data, cache_bust_prefix
 
 router = APIRouter(tags=["webhooks"])
 
@@ -28,9 +28,22 @@ def get_next_salesperson():
     # Attach employee metadata (is_active, leaves, branch, section)
     try:
         meta_res = supabase.table("settings").select("*").like("id", "emp_meta_%").execute()
-        meta_map = {m["id"].replace("emp_meta_", ""): m.get("data", {}) for m in (meta_res.data or [])}
+        meta_map = {}
+        for m in (meta_res.data or []):
+            mid = str(m.get("id", "")).replace("emp_meta_", "").strip()
+            mdata = m.get("data")
+            if isinstance(mdata, str):
+                import json
+                try:
+                    mdata = json.loads(mdata)
+                except Exception:
+                    mdata = {}
+            if isinstance(mdata, dict):
+                meta_map[mid] = mdata
         for u in sales_users:
-            u.update(meta_map.get(u["id"], {}))
+            uid = str(u.get("id", "")).strip()
+            if uid in meta_map:
+                u.update(meta_map[uid])
     except Exception:
         pass
 
@@ -354,6 +367,8 @@ async def whatsapp_webhook(request: Request):
                     "updated_at": now_iso()
                 }
                 supabase.table("leads").insert(doc).execute()
+                cache_bust_prefix("leads_raw_")
+                cache_bust_prefix("admin_stats_")
                 return {"status": "success", "action": "created", "lead_id": lid}
             else:
                 # Existing lead found! Update the existing lead with the new WhatsApp message
@@ -400,6 +415,8 @@ async def whatsapp_webhook(request: Request):
                         update_payload["assigned_to_name"] = next_sales["name"]
 
                 supabase.table("leads").update(update_payload).eq("id", lead_id).execute()
+                cache_bust_prefix("leads_raw_")
+                cache_bust_prefix("admin_stats_")
                 return {"status": "updated", "action": "message_appended", "lead_id": lead_id}
 
         finally:

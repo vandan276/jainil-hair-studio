@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from pydantic import BaseModel
 from ..db import supabase
-from ..utils import unpack_data, require_admin, new_id, now_iso
+from ..utils import unpack_data, require_admin, new_id, now_iso, cache_get, cache_set, cache_bust_prefix
 
 router = APIRouter(tags=["admin_dashboard"])
 
@@ -19,6 +19,11 @@ def admin_stats(branch: Optional[str] = None, user: dict = Depends(require_admin
     try:
         if user.get("email", "").lower() != "superadmin@jainil.com":
             branch = user.get("branch")
+
+        cache_key = f"admin_stats_{branch or 'all'}"
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
 
         users_q = supabase.table("users").select("id").eq("role", "user")
         users_count = len(users_q.execute().data)
@@ -67,7 +72,7 @@ def admin_stats(branch: Optional[str] = None, user: dict = Depends(require_admin
             recent_orders = unpack_data(ro_q.execute().data, "order_data")
         except: recent_orders = []
         
-        return {
+        result = {
             "users": users_count,
             "bookings": bookings_count,
             "orders": orders_count,
@@ -81,6 +86,8 @@ def admin_stats(branch: Optional[str] = None, user: dict = Depends(require_admin
             "daily_sales_details": [], "daily_services_details": [],
             "daily_website_products_details": [], "daily_salon_products_details": []
         }
+        cache_set(cache_key, result, ttl=60)
+        return result
     except Exception as e:
         return {"error": str(e), "traceback": traceback.format_exc()}
 
@@ -96,6 +103,7 @@ def admin_orders(limit: int = 200, branch: Optional[str] = None, user: dict = De
 @router.patch("/admin/orders/{oid}")
 def admin_update_order(oid: str, data: dict, _: dict = Depends(require_admin)):
     supabase.table("orders").update(data).eq("id", oid).execute()
+    cache_bust_prefix("admin_stats_")
     return {"ok": True}
 
 @router.get("/admin/expenses")

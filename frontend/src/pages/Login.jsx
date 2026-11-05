@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { useLang } from "@/context/LanguageContext";
-import { formatApiError } from "@/lib/api";
+import api, { formatApiError } from "@/lib/api";
 import { toast } from "sonner";
 
 export default function Login() {
@@ -20,17 +20,36 @@ export default function Login() {
     try {
       const u = await login(email, password);
       toast.success(t("welcomeBack").replace("{name}", u.name));
-      nav(
-        u.role === "admin"
-          ? "/admin"
-          : u.role === "sales"
-          ? "/sales-panel"
-          : u.role === "service"
-          ? "/service-panel"
-          : u.role === "receptionist"
-          ? "/receptionist-panel"
-          : (loc.state?.from?.pathname || "/dashboard")
-      );
+
+      const isStaff = ["sales", "service", "employee", "receptionist"].includes(u.role);
+      let isVerified = false;
+      if (isStaff) {
+        try {
+          const attRes = await api.get("/attendance/today");
+          isVerified = Boolean(attRes.data?.verified);
+        } catch {
+          isVerified = false;
+        }
+      }
+
+      const defaultDest = u.role === "admin"
+        ? "/admin"
+        : u.role === "sales"
+        ? "/sales-panel"
+        : u.role === "service"
+        ? "/service-panel"
+        : u.role === "receptionist"
+        ? "/receptionist-panel"
+        : (loc.state?.from?.pathname || "/dashboard");
+
+      if (isStaff && !isVerified) {
+        nav("/attendance-verify", { 
+          replace: true,
+          state: { from: { pathname: loc.state?.from?.pathname || defaultDest } } 
+        });
+      } else {
+        nav(defaultDest, { replace: true });
+      }
     } catch (err) {
       toast.error(formatApiError(err));
     } finally { setLoading(false); }

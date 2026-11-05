@@ -27,6 +27,10 @@
       "dest": "main.py"
     },
     {
+      "src": "/orders/(.*)/invoice",
+      "dest": "main.py"
+    },
+    {
       "src": "/static/(.*)",
       "dest": "/frontend/static/$1"
     },

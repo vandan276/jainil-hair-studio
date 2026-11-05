@@ -370,14 +370,15 @@ export default function Consultancy() {
                 <p className="text-sm font-medium mb-3">6 - Budget Preference</p>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   {[
-                    { label: "Basic", range: "Standard Care & Restoration" },
-                    { label: "Recommended Standard", range: "Advanced Integration & Volume" },
-                    { label: "Premium", range: "Bespoke Luxury & Undetectable Parting" }
+                    { label: "Basic", price: "₹10,000 to ₹18,000", range: "Standard Care & Restoration" },
+                    { label: "Recommended Standard", price: "₹23,000 to ₹30,000", range: "Advanced Integration & Volume" },
+                    { label: "Premium", price: "More Than ₹30,000", range: "Bespoke Luxury & Undetectable Parting" }
                   ].map(opt => (
-                    <label key={opt.label} className={`border p-4 text-center cursor-pointer transition-all ${formData.budget_range === opt.label ? 'border-jainil-gold bg-jainil-gold/5' : 'border-jainil-border hover:border-jainil-gold/50'}`}>
+                    <label key={opt.label} className={`border p-4 text-center cursor-pointer transition-all rounded-xl ${formData.budget_range === opt.label ? 'border-jainil-gold bg-jainil-gold/5 shadow-xs ring-1 ring-jainil-gold/40' : 'border-jainil-border hover:border-jainil-gold/50'}`}>
                       <input type="radio" name="budget_range" value={opt.label} checked={formData.budget_range === opt.label} onChange={handleChange} className="hidden" />
-                      <div className="text-xs uppercase tracking-widest text-jainil-muted mb-2">{opt.label}</div>
-                      <div className="font-medium text-jainil-text">{opt.range}</div>
+                      <div className="text-[11px] uppercase tracking-widest text-jainil-muted mb-1 font-bold">{opt.label}</div>
+                      <div className="text-base font-bold text-gray-900 mb-1">{opt.price}</div>
+                      <div className="text-xs text-jainil-muted font-medium">{opt.range}</div>
                     </label>
                   ))}
                 </div>

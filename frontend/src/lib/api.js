@@ -33,6 +33,7 @@ api.interceptors.response.use(
   }
 );
 
+export { api };
 export default api;
 
 export function getMediaUrl(url) {

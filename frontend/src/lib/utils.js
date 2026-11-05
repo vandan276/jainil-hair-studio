@@ -7,7 +7,7 @@ export function cn(...inputs) {
 
 export const downloadOrderInvoice = async (api, oid) => {
   const resp = await api.get(`/orders/${oid}/invoice`, { responseType: 'blob' });
-  const url = window.URL.createObjectURL(new Blob([resp.data]));
+  const url = window.URL.createObjectURL(new Blob([resp.data], { type: 'application/pdf' }));
   const link = document.createElement('a');
   link.href = url;
   link.setAttribute('download', `Jainil_Hair_Studio_Invoice_${oid.slice(0, 8).toUpperCase()}.pdf`);

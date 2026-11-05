@@ -1,13 +1,23 @@
 import time
+import json
 from datetime import datetime, timedelta
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from pydantic import BaseModel
 from typing import Optional, List
 
 from ..db import supabase
-from ..utils import new_id, now_iso, get_current_user, require_employee, require_admin, unpack_data
+from ..utils import (
+    new_id, now_iso, get_current_user, require_employee, require_admin,
+    unpack_data, cache_get, cache_set, cache_bust_prefix
+)
 
 router = APIRouter(tags=["leads"])
+
+
+def bust_leads_cache():
+    """Invalidate cached lead lists and dashboard stats after any lead mutation."""
+    cache_bust_prefix("leads_raw_")
+    cache_bust_prefix("admin_stats_")
 
 class LeadIn(BaseModel):
     name: str
@@ -37,6 +47,12 @@ class LeadNoteIn(BaseModel):
 class TransferLeadIn(BaseModel):
     target_id: Optional[str] = None
     email: Optional[str] = None
+    lead_ids: Optional[List[str]] = None
+
+class BulkTransferLeadsIn(BaseModel):
+    lead_ids: List[str]
+    target_id: Optional[str] = None
+    email: Optional[str] = None
 
 class CallLogIn(BaseModel):
     duration: int
@@ -48,25 +64,83 @@ class CallLogIn(BaseModel):
     next_followup_time: Optional[str] = None
     converted_date: Optional[str] = None
     token_date: Optional[str] = None
+    token_received_date: Optional[str] = None
     sale_amount: Optional[float] = None
     pending_amount: Optional[float] = None
     payment_mode: Optional[str] = None
     txn_id: Optional[str] = None
     consulted_by: Optional[str] = None
 
-def fetch_all_leads_chunked(query_builder, max_records: int = 10000):
-    """Fetches leads using range-based chunking so queries don't get stuck at the 1,000 limit."""
+def fetch_all_leads_chunked(query_builder_or_factory, max_records: int = 3000):
+    """Fetches leads using range-based chunking with a fresh query per page so offset/limit params don't accumulate."""
     all_rows = []
     chunk_size = 1000
     offset = 0
+    seen_ids = set()
     while offset < max_records:
-        res = query_builder.range(offset, offset + chunk_size - 1).execute()
+        qb = query_builder_or_factory() if callable(query_builder_or_factory) else query_builder_or_factory
+        res = qb.range(offset, offset + chunk_size - 1).execute()
         rows = res.data or []
-        all_rows.extend(rows)
-        if len(rows) < chunk_size:
+        if not rows:
+            break
+        new_count = 0
+        for r in rows:
+            rid = r.get("id")
+            if rid is not None:
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+            all_rows.append(r)
+            new_count += 1
+        if len(rows) < chunk_size or new_count == 0:
             break
         offset += chunk_size
     return all_rows
+
+
+def _get_raw_leads_for_user(user: dict) -> list:
+    """Fetch raw lead rows for a user with a 45s in-memory cache shared between /leads and /sales/dashboard."""
+    role = (user.get("role") or "").lower().strip()
+    user_id = str(user.get("id") or "")
+    user_name = str(user.get("name") or "").strip()
+    user_branch = str(user.get("branch") or "")
+    user_section = str(user.get("section") or "")
+
+    cache_key = f"leads_raw_{role}_{user_id}_{user_name}_{user_branch}_{user_section}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return [dict(r) for r in cached]
+
+    if role in ["admin", "super_admin"]:
+        raw_rows = fetch_all_leads_chunked(
+            lambda: supabase.table("leads").select("*").order("created_at", desc=True),
+            max_records=3000,
+        )
+    elif role in ["sales", "employee", "staff"]:
+        leads1 = fetch_all_leads_chunked(
+            lambda: supabase.table("leads").select("*").eq("assigned_to", user_id).order("created_at", desc=True),
+            max_records=2500,
+        )
+        leads2 = []
+        if user_name:
+            leads2 = fetch_all_leads_chunked(
+                lambda: supabase.table("leads").select("*").eq("assigned_to_name", user_name).order("created_at", desc=True),
+                max_records=2500,
+            )
+        merged = {l["id"]: l for l in (leads1 + leads2) if l.get("id")}
+        raw_rows = sorted(merged.values(), key=lambda x: x.get("created_at", ""), reverse=True)
+    elif role in ["service", "receptionist"]:
+        res1 = supabase.table("leads").select("*").eq("assigned_to", user_id).limit(500).execute()
+        res2 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", user_branch).eq("section", user_section).limit(500).execute()
+        res3 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", user_branch).eq("section", "Not Decided").limit(500).execute()
+        res4 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", "Not Decided").limit(500).execute()
+        merged = {l["id"]: l for l in ((res1.data or []) + (res2.data or []) + (res3.data or []) + (res4.data or [])) if l.get("id")}
+        raw_rows = sorted(merged.values(), key=lambda x: x.get("created_at", ""), reverse=True)
+    else:
+        raw_rows = []
+
+    cache_set(cache_key, raw_rows, ttl=45)
+    return [dict(r) for r in raw_rows]
 
 
 @router.post("/leads")
@@ -100,51 +174,19 @@ def create_lead(data: LeadIn, user: dict = Depends(require_employee)):
         "updated_at": now_iso()
     }
     supabase.table("leads").insert(doc).execute()
+    bust_leads_cache()
     return doc
 
 
 @router.get("/leads")
 def list_leads(user: dict = Depends(require_employee)):
     try:
-        role = (user.get("role") or "").lower().strip()
-        user_id = str(user.get("id") or "")
-        user_name = str(user.get("name") or "").strip()
-
-        if role in ["admin", "super_admin"]:
-            # Admins see global leads
-            q = supabase.table("leads").select("*").order("created_at", desc=True)
-            all_leads = fetch_all_leads_chunked(q, max_records=5000)
-            return unpack_data(all_leads, "data")
-
-        elif role in ["sales", "employee", "staff"]:
-            # Sales staff only see their own assigned leads (by ID or by Name)
-            q1 = supabase.table("leads").select("*").eq("assigned_to", user_id).order("created_at", desc=True)
-            leads1 = fetch_all_leads_chunked(q1)
-
-            leads2 = []
-            if user_name:
-                q2 = supabase.table("leads").select("*").eq("assigned_to_name", user_name).order("created_at", desc=True)
-                leads2 = fetch_all_leads_chunked(q2)
-
-            merged = {l["id"]: l for l in (leads1 + leads2)}
-            return unpack_data(sorted(merged.values(), key=lambda x: x.get("created_at", ""), reverse=True), "data")
-
-        elif role in ["service", "receptionist"]:
-            user_branch = user.get("branch") or ""
-            user_section = user.get("section") or ""
-            
-            res1 = supabase.table("leads").select("*").eq("assigned_to", user_id).limit(500).execute()
-            res2 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", user_branch).eq("section", user_section).limit(500).execute()
-            res3 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", user_branch).eq("section", "Not Decided").limit(500).execute()
-            res4 = supabase.table("leads").select("*").is_("assigned_to", "null").eq("branch", "Not Decided").limit(500).execute()
-            
-            merged = {l["id"]: l for l in (res1.data + res2.data + res3.data + res4.data)}
-            return unpack_data(sorted(merged.values(), key=lambda x: x.get("created_at", ""), reverse=True), "data")
-        else:
-            return []
+        raw_rows = _get_raw_leads_for_user(user)
+        return unpack_data(raw_rows, "data")
     except Exception as e:
         print(f"Error in list_leads: {e}")
         return []
+
 
 @router.get("/leads/duplicates")
 def get_duplicate_leads(user: dict = Depends(require_employee)):
@@ -157,7 +199,7 @@ def get_duplicate_leads(user: dict = Depends(require_employee)):
     
     # Get all leads
     res = supabase.table("leads").select("*").execute()
-    leads = [unpack_data(d, "data")[0] for d in res.data]
+    leads = [unpack_data([d], "data")[0] for d in (res.data or [])]
     
     by_phone = {}
     for d in leads:
@@ -175,11 +217,14 @@ def get_duplicate_leads(user: dict = Depends(require_employee)):
             duplicates[display_phone] = group
             
     return {"secret": secret, "duplicates": duplicates}
+
+
 @router.get("/leads/{lid}")
 def get_lead(lid: str, user: dict = Depends(require_employee)):
     res = supabase.table("leads").select("*").eq("id", lid).execute()
     if not res.data:
         raise HTTPException(404, "Lead not found")
+    data = res.data[0]
     role = (user.get("role") or "").lower().strip()
     if role in ["employee", "sales", "staff"] and data.get("assigned_to") and data.get("assigned_to") != user["id"]:
         if not (user.get("name") and data.get("assigned_to_name") == user.get("name")):
@@ -214,6 +259,29 @@ async def update_lead(lid: str, request: Request, user: dict = Depends(require_e
         elif field not in ["id", "created_at", "updated_at", "created_by", "notes", "data", "new_note"]:
             existing_data[field] = value
 
+    # Explicitly ensure converted_date and token_received_date are synced
+    if data.get("status") == "converted":
+        update_data["follow_up_date"] = None
+        update_data["follow_up_time"] = None
+        c_date = data.get("converted_date") or existing_data.get("converted_date") or now_iso()[:10]
+        existing_data["converted_date"] = c_date
+        existing_data["converted_at"] = (c_date + "T12:00:00Z") if len(c_date) == 10 else c_date
+    elif "converted_date" in data:
+        val = data["converted_date"]
+        existing_data["converted_date"] = val
+        if val:
+            existing_data["converted_at"] = (val + "T12:00:00Z") if len(val) == 10 else val
+
+    if data.get("status") == "token received":
+        t_date = data.get("token_received_date") or data.get("token_date") or existing_data.get("token_received_date") or now_iso()[:10]
+        existing_data["token_received_date"] = t_date
+        existing_data["token_received_at"] = (t_date + "T12:00:00Z") if len(t_date) == 10 else t_date
+    elif "token_received_date" in data:
+        val = data["token_received_date"]
+        existing_data["token_received_date"] = val
+        if val:
+            existing_data["token_received_at"] = (val + "T12:00:00Z") if len(val) == 10 else val
+
     # If comment is provided and changed/new, log it into notes history
     if "comment" in data:
         new_comment_val = (data.get("comment") or "").strip()
@@ -234,6 +302,7 @@ async def update_lead(lid: str, request: Request, user: dict = Depends(require_e
     update_data["data"] = existing_data
     
     res = supabase.table("leads").update(update_data).eq("id", lid).execute()
+    bust_leads_cache()
     return unpack_data(res.data, "data")[0] if res.data else {}
 
 
@@ -248,6 +317,7 @@ def add_lead_note(lid: str, data: LeadNoteIn, user: dict = Depends(require_emplo
     current_notes.append(note)
     
     supabase.table("leads").update({"notes": current_notes, "updated_at": now_iso()}).eq("id", lid).execute()
+    bust_leads_cache()
     return {"ok": True, "note": note}
 
 
@@ -269,18 +339,94 @@ def assign_lead(lid: str, data: dict, user: dict = Depends(require_admin)):
         "assigned_to_name": assigned_to_name,
         "updated_at": now_iso()
     }).eq("id", lid).execute()
+    bust_leads_cache()
     
     return unpack_data(res.data, "data")[0] if res.data else {}
 
 
-@router.post("/leads/{lid}/transfer")
-def transfer_lead(lid: str, data: TransferLeadIn, user: dict = Depends(require_employee)):
+def _perform_lead_transfer(lid: str, target_user: dict, current_user: dict, timestamp: str):
     res = supabase.table("leads").select("*").eq("id", lid).execute()
     if not res.data:
-        raise HTTPException(404, "Lead not found")
+        return False
     existing_lead = res.data[0]
     existing_data = existing_lead.get("data") or {}
 
+    target_name = target_user.get("name") or "Staff"
+    current_user_name = current_user.get("name") or "Staff"
+
+    update_data = {
+        "assigned_to": target_user["id"],
+        "assigned_to_name": target_name,
+        "updated_at": timestamp
+    }
+
+    if target_user.get("branch"):
+        update_data["branch"] = target_user["branch"]
+    if target_user.get("section"):
+        update_data["section"] = target_user["section"]
+
+    existing_data["is_transferred"] = True
+    existing_data["transferred_from_id"] = current_user["id"]
+    existing_data["transferred_from_name"] = current_user_name
+    existing_data["transferred_at"] = timestamp
+    update_data["data"] = existing_data
+
+    current_notes = existing_lead.get("notes") or []
+    note = {
+        "text": f"Lead transferred from {current_user_name} to {target_name}",
+        "author": "System",
+        "timestamp": timestamp
+    }
+    current_notes.append(note)
+    update_data["notes"] = current_notes
+
+    supabase.table("leads").update(update_data).eq("id", lid).execute()
+    return True
+
+
+@router.post("/leads/bulk-transfer")
+@router.post("/leads/transfer/bulk")
+def bulk_transfer_leads(data: BulkTransferLeadsIn, user: dict = Depends(require_employee)):
+    if not data.lead_ids:
+        raise HTTPException(400, "No leads specified for transfer")
+
+    target_user = None
+    if data.target_id:
+        target_res = supabase.table("users").select("*").eq("id", data.target_id).execute()
+        if target_res.data:
+            target_user = target_res.data[0]
+    elif data.email:
+        target_email = data.email.strip().lower()
+        target_res = supabase.table("users").select("*").ilike("email", target_email).limit(1).execute()
+        if target_res.data:
+            target_user = target_res.data[0]
+
+    if not target_user:
+        raise HTTPException(404, "Target employee not found")
+    if target_user["id"] == user["id"]:
+        raise HTTPException(400, "Cannot transfer leads to yourself")
+
+    now = now_iso()
+    transferred_count = 0
+    for lid in data.lead_ids:
+        try:
+            if _perform_lead_transfer(lid, target_user, user, now):
+                transferred_count += 1
+        except Exception:
+            pass
+
+    bust_leads_cache()
+    target_name = target_user.get("name") or "Staff"
+    return {
+        "ok": True,
+        "status": "success",
+        "transferred_count": transferred_count,
+        "assigned_to": target_name
+    }
+
+
+@router.post("/leads/{lid}/transfer")
+def transfer_lead(lid: str, data: TransferLeadIn, user: dict = Depends(require_employee)):
     target_user = None
     if data.target_id:
         target_res = supabase.table("users").select("*").eq("id", data.target_id).execute()
@@ -297,37 +443,21 @@ def transfer_lead(lid: str, data: TransferLeadIn, user: dict = Depends(require_e
     if target_user["id"] == user["id"]:
         raise HTTPException(400, "Cannot transfer lead to yourself")
 
+    now = now_iso()
+    ids_to_transfer = list(dict.fromkeys([lid] + (data.lead_ids or [])))
+    transferred_count = 0
+    for lead_id in ids_to_transfer:
+        if _perform_lead_transfer(lead_id, target_user, user, now):
+            transferred_count += 1
+
+    bust_leads_cache()
     target_name = target_user.get("name") or "Staff"
-    current_user_name = user.get("name") or "Staff"
-
-    update_data = {
-        "assigned_to": target_user["id"],
-        "assigned_to_name": target_name,
-        "updated_at": now_iso()
+    return {
+        "ok": True,
+        "status": "success",
+        "transferred_count": transferred_count,
+        "assigned_to": target_name
     }
-
-    if target_user.get("branch"):
-        update_data["branch"] = target_user["branch"]
-    if target_user.get("section"):
-        update_data["section"] = target_user["section"]
-
-    existing_data["is_transferred"] = True
-    existing_data["transferred_from_id"] = user["id"]
-    existing_data["transferred_from_name"] = current_user_name
-    existing_data["transferred_at"] = now_iso()
-    update_data["data"] = existing_data
-
-    current_notes = existing_lead.get("notes") or []
-    note = {
-        "text": f"Lead transferred from {current_user_name} to {target_name}",
-        "author": "System",
-        "timestamp": now_iso()
-    }
-    current_notes.append(note)
-    update_data["notes"] = current_notes
-
-    supabase.table("leads").update(update_data).eq("id", lid).execute()
-    return {"ok": True, "status": "success", "assigned_to": target_name}
 
 
 @router.post("/leads/{lid}/calls")
@@ -354,6 +484,10 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
     
     update_data = {"updated_at": now_iso()}
     
+    existing_data = lead_dict.get("data") or {}
+    if not isinstance(existing_data, dict):
+        existing_data = {}
+
     if data.outcome == "Not Picked Up":
         if data.grade and data.grade.lower() == "dead" and not data.next_followup_date:
             update_data["status"] = "dead"
@@ -390,10 +524,16 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
         update_data["status"] = "token received"
         update_data["follow_up_date"] = data.next_followup_date
         update_data["follow_up_time"] = data.next_followup_time
+        t_date = data.token_date or data.token_received_date or now_iso()[:10]
+        existing_data["token_received_date"] = t_date
+        existing_data["token_received_at"] = (t_date + "T12:00:00Z") if len(t_date) == 10 else t_date
     elif data.outcome == "Converted":
         update_data["status"] = "converted"
         update_data["follow_up_date"] = None
         update_data["follow_up_time"] = None
+        c_date = data.converted_date or now_iso()[:10]
+        existing_data["converted_date"] = c_date
+        existing_data["converted_at"] = (c_date + "T12:00:00Z") if len(c_date) == 10 else c_date
 
     notes_to_add = []
     
@@ -415,8 +555,8 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
     # Sale Amount Logic
     order_id = None
     if data.sale_amount:
-        eff_date = data.converted_date if data.outcome == "Converted" else (data.token_date if data.outcome == "Token Received" else None)
-        payment_ts = f"{eff_date}T12:00:00Z" if eff_date else now_iso()
+        eff_date = data.converted_date if data.outcome == "Converted" else (data.token_date or data.token_received_date if data.outcome == "Token Received" else None)
+        payment_ts = f"{eff_date}T12:00:00Z" if eff_date and len(eff_date) == 10 else (eff_date or now_iso())
         
         payment = {
             "amount": data.sale_amount,
@@ -428,7 +568,6 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
         }
         if hasattr(data, "txn_id") and data.txn_id:
             payment["txn_id"] = data.txn_id
-        existing_data = lead_dict.get("data") or {}
         
         if data.outcome == "Converted":
             prev_total = float(existing_data.get("total_sale_amount") or 0)
@@ -449,7 +588,6 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
         # Double check sanity: calculate from payments directly
         existing_data["total_sale_amount"] = sum([float(p.get("amount", 0)) for p in existing_data["payments"]])
         
-        update_data["data"] = existing_data
         ptype = "Token" if data.outcome == "Token Received" else "Closure Amount"
         pmode = data.payment_mode or "Not Specified"
         date_str = f" | Date: {eff_date}" if eff_date else ""
@@ -512,7 +650,9 @@ def log_call(lid: str, data: CallLogIn, user: dict = Depends(require_employee)):
         current_notes.extend(notes_to_add)
         update_data["notes"] = current_notes
         
+    update_data["data"] = existing_data
     supabase.table("leads").update(update_data).eq("id", lid).execute()
+    bust_leads_cache()
     return {"ok": True, "call_id": call_id, "order_id": order_id}
 
 @router.patch("/leads/{lid}/visit")
@@ -535,6 +675,7 @@ def schedule_visit(lid: str, data: dict, user: dict = Depends(require_employee))
         update_data["notes"] = current_notes
         
     supabase.table("leads").update(update_data).eq("id", lid).execute()
+    bust_leads_cache()
     return {"ok": True}
 
 
@@ -551,32 +692,21 @@ def get_sales_dashboard(
     user: dict = Depends(require_employee)
 ):
     try:
-        fields = "created_at, updated_at, status, grade, follow_up_date, assigned_to, assigned_to_name, branch, section, data"
-        role = (user.get("role") or "").lower().strip()
-        user_id = str(user.get("id") or "")
-        user_name = str(user.get("name") or "").strip()
+        # Determine employee monthly target (already attached to user via _resolve_user_by_id)
+        employee_target = None
+        raw_target = user.get("monthly_target")
+        if raw_target is not None and str(raw_target).strip() != "":
+            try:
+                val = float(raw_target)
+                if val > 0:
+                    employee_target = val
+            except (ValueError, TypeError):
+                pass
 
-        if role in ["admin", "super_admin"]:
-            q = supabase.table("leads").select(fields).order("created_at", desc=True)
-            docs = fetch_all_leads_chunked(q, max_records=5000)
-        elif role in ["sales", "employee", "staff"]:
-            q1 = supabase.table("leads").select(fields).eq("assigned_to", user_id)
-            docs1 = fetch_all_leads_chunked(q1)
-            docs2 = []
-            if user_name:
-                q2 = supabase.table("leads").select(fields).eq("assigned_to_name", user_name)
-                docs2 = fetch_all_leads_chunked(q2)
-            merged = {l["id"]: l for l in (docs1 + docs2)}
-            docs = list(merged.values())
-        elif role in ["service", "receptionist"]:
-            user_branch = user.get("branch") or ""
-            user_section = user.get("section") or ""
-            res1 = supabase.table("leads").select(fields).eq("assigned_to", user_id).limit(500).execute()
-            res2 = supabase.table("leads").select(fields).is_("assigned_to", "null").eq("branch", user_branch).eq("section", user_section).limit(300).execute()
-            merged = {l["id"]: l for l in (res1.data + res2.data)}
-            docs = list(merged.values())
-        else:
-            docs = []
+        final_monthly_target = employee_target if employee_target and employee_target > 0 else 100000.0
+
+        # Reuse cached raw leads for this user so /sales/dashboard and /leads share a single fetch
+        docs = _get_raw_leads_for_user(user)
 
         target_date = date if date else now_iso()[:10]
         res_date = results_date if results_date else target_date
@@ -688,22 +818,24 @@ def get_sales_dashboard(
                 "on_hold": len([d for d in docs if check_result(d, ["in process"]) and d.get("grade") == "Cold"]),
                 "closed_lost": len([d for d in docs if check_result(d, ["dead"]) and d.get("grade") in ["Hot", "Warm"]]),
                 "monthly_sales": round(monthly_sales, 2),
-                "monthly_target": user.get("monthly_target", 100000.0)
+                "monthly_target": final_monthly_target
             }
         }
         return stats
     except Exception as e:
         print(f"Error in get_sales_dashboard: {e}")
+        fallback_target = final_monthly_target if ('final_monthly_target' in locals() and final_monthly_target) else 100000.0
         return {
             "open": {"overdues": 0, "due_today": 0, "total_assigned": 0, "opportunities": 0},
             "periodic": {"leads": 0, "calls_made": 0, "activities_completed": 0, "messages_sent": 0, "sales": 0},
-            "result": {"converted": 0, "token_received": 0, "visited": 0, "recycled": 0, "dead": 0, "closed_won": 0, "on_hold": 0, "closed_lost": 0, "monthly_sales": 0, "monthly_target": 100000.0}
+            "result": {"converted": 0, "token_received": 0, "visited": 0, "recycled": 0, "dead": 0, "closed_won": 0, "on_hold": 0, "closed_lost": 0, "monthly_sales": 0, "monthly_target": fallback_target}
         }
 
 @router.delete("/leads/{lid}")
 def delete_lead(lid: str, user: dict = Depends(require_employee)):
     # You might want to restrict this to admins or allow anyone in sales to delete
     res = supabase.table("leads").delete().eq("id", lid).execute()
+    bust_leads_cache()
     return {"ok": True}
 
 
@@ -717,8 +849,8 @@ def delete_payment(lid: str, payment_ts: str, user: dict = Depends(require_emplo
     existing_data = lead_dict.get("data") or {}
     payments = existing_data.get("payments") or []
     
-    # Filter out the payment with the matching timestamp
-    new_payments = [p for p in payments if p.get("timestamp") != payment_ts]
+    # Filter out the payment with the matching ID or timestamp
+    new_payments = [p for p in payments if str(p.get("id") or "") != payment_ts and str(p.get("timestamp") or "") != payment_ts]
     
     if len(new_payments) == len(payments):
         raise HTTPException(404, "Payment not found")
@@ -732,5 +864,6 @@ def delete_payment(lid: str, payment_ts: str, user: dict = Depends(require_emplo
     }
     
     supabase.table("leads").update(update_data).eq("id", lid).execute()
+    bust_leads_cache()
     
     return {"message": "Payment deleted successfully"}

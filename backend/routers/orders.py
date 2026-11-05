@@ -5,7 +5,10 @@ from typing import Optional, List
 import io
 
 from ..db import supabase
-from ..utils import new_id, now_iso, get_current_user, require_employee, require_admin, unpack_data
+from ..utils import (
+    new_id, now_iso, get_current_user, require_employee, require_admin,
+    unpack_data, cache_bust, cache_bust_prefix
+)
 
 router = APIRouter(tags=["orders_bookings"])
 
@@ -123,15 +126,15 @@ async def create_order(request: Request, user: dict = Depends(get_current_user))
                         if current_stock is not None:
                             new_stock = max(0, int(current_stock) - qty)
                             supabase.table("products").update({"stock": new_stock}).eq("id", prod_id).execute()
-                        
+
+        cache_bust("products_all")
+        cache_bust("clients_segmentation")
+        cache_bust_prefix("admin_stats_")
         return {"id": oid, "order_id": oid, **doc}
     except Exception as e:
         import traceback
         err_msg = traceback.format_exc()
-        try:
-            supabase.table("leads").insert({"phone": "+9999999999", "name": "ERROR_LOG", "wallet": 0, "data": {"error": err_msg}}).execute()
-        except:
-            pass
+        print(f"Error in create_order: {err_msg}")
         raise HTTPException(500, detail=f"Server error: {str(e)}")
 
 @router.get("/orders")
@@ -152,7 +155,8 @@ def update_order_status(oid: str, data: StatusUpdate, user: dict = Depends(requi
     return {"ok": True, "status": data.status}
 
 @router.get("/orders/{oid}/invoice")
-def download_invoice(oid: str, user: dict = Depends(get_current_user)):
+@router.get("/api/orders/{oid}/invoice")
+def download_invoice(oid: str, download: Optional[bool] = False):
     from reportlab.pdfgen import canvas
     from reportlab.lib.pagesizes import mm
     from io import BytesIO
@@ -165,6 +169,8 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
 
     row = res.data[0]
     od = row.get("order_data") or {}
+    if not isinstance(od, dict):
+        od = {}
 
     # Fetch all employees/stylists to map IDs to names
     employees_map = {}
@@ -176,27 +182,33 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
         print("Error fetching employees map:", e)
 
     # Resolve customer wallet balance by looking up lead
-    phone = od.get("phone", row.get("phone", ""))
+    phone = str(od.get("phone") or row.get("phone") or "").strip()
     lead_wallet = 0.0
     if phone:
         clean_phone = phone
         if not clean_phone.startswith("+"):
             clean_phone = "+" + clean_phone
-        leads_res = supabase.table("leads").select("wallet, data").eq("phone", clean_phone).limit(1).execute()
-        if not leads_res.data:
-            leads_res = supabase.table("leads").select("wallet, data").eq("phone", phone).limit(1).execute()
-        if leads_res.data:
-            lead_data = leads_res.data[0].get("data") or {}
-            lead_wallet = float(leads_res.data[0].get("wallet") or lead_data.get("wallet", 0.0))
+        try:
+            leads_res = supabase.table("leads").select("wallet, data").eq("phone", clean_phone).limit(1).execute()
+            if not leads_res.data:
+                leads_res = supabase.table("leads").select("wallet, data").eq("phone", phone).limit(1).execute()
+            if leads_res.data:
+                lead_data = leads_res.data[0].get("data") or {}
+                raw_wallet = leads_res.data[0].get("wallet") or lead_data.get("wallet", 0.0)
+                lead_wallet = float(raw_wallet or 0.0)
+        except Exception as e:
+            print("Error fetching lead wallet:", e)
 
     phone_number = phone
     if phone_number.startswith("+91"):
         phone_number = phone_number[3:]
+    elif phone_number.startswith("91") and len(phone_number) > 10:
+        phone_number = phone_number[2:]
 
     # Resolve branch name
-    branch_name = od.get("branch", "Subhanpura")
+    branch_name = od.get("branch") or "Subhanpura"
     branch_contact = "7405088809"
-    if branch_name.lower() == "surat":
+    if str(branch_name).lower() == "surat":
         branch_contact = "8799288809"
 
     # Invoice sequence number formatting (E.g. 0948/B2C/26-27)
@@ -210,7 +222,7 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     dt = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
     if created_str:
         try:
-            dt = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(str(created_str).replace("Z", "+00:00"))
             ist = timezone(timedelta(hours=5, minutes=30))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
@@ -230,21 +242,39 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     invoice_date = dt.strftime("%d-%m-%Y %I:%M %p")
 
     # Math calculations
-    items = od.get("items", [])
-    subtotal_before_tax_and_disc = 0
+    raw_items = od.get("items") or []
+    items = raw_items if isinstance(raw_items, list) else []
+    subtotal_before_tax_and_disc = 0.0
     for it in items:
-        p = float(it.get("price", 0))
-        q = float(it.get("quantity", it.get("qty", 1)))
-        subtotal_before_tax_and_disc += (p * q)
+        if not isinstance(it, dict):
+            continue
+        try:
+            p = float(it.get("price") or 0.0)
+            q = float(it.get("quantity") or it.get("qty") or 1.0)
+            subtotal_before_tax_and_disc += (p * q)
+        except (ValueError, TypeError):
+            pass
         
-    point_discount = float(od.get("discount", 0.0))
-    grand_total = float(od.get("total", row.get("total_amount", 0.0)))
+    try:
+        point_discount = float(od.get("discount") or 0.0)
+    except (ValueError, TypeError):
+        point_discount = 0.0
+
+    try:
+        grand_total = float(od.get("total") or row.get("total_amount") or 0.0)
+    except (ValueError, TypeError):
+        grand_total = subtotal_before_tax_and_disc - point_discount
 
     # Amount Paid and Due
     total_paid = 0.0
-    split_payments = od.get("split_payments", [])
+    split_payments = od.get("split_payments") or []
+    if not isinstance(split_payments, list):
+        split_payments = []
     if split_payments:
-        total_paid = sum(float(p.get("amount", 0.0)) for p in split_payments)
+        try:
+            total_paid = sum(float(p.get("amount") or 0.0) for p in split_payments if isinstance(p, dict))
+        except (ValueError, TypeError):
+            total_paid = grand_total
     else:
         total_paid = grand_total
     amount_due = max(0.0, grand_total - total_paid)
@@ -253,7 +283,7 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     def wrap_text(text, max_chars):
         if not text:
             return [""]
-        words = text.split()
+        words = str(text).split()
         lines = []
         curr_line = ""
         for w in words:
@@ -264,19 +294,23 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
                 curr_line = w
         if curr_line:
             lines.append(curr_line)
-        return lines
+        return lines or [""]
 
     # Calculate height contribution of rows
     row_heights_sum = 0
     for it in items:
-        name_lines = len(wrap_text(it.get("name", ""), 18))
+        if not isinstance(it, dict):
+            continue
+        name_lines = len(wrap_text(it.get("name") or "Service", 18))
         providers = []
         p1 = it.get("service_provider")
         p2 = it.get("service_provider_2")
-        if p1: providers.append(employees_map.get(p1, p1))
-        if p2: providers.append(employees_map.get(p2, p2))
-        for extra_id in it.get("extra_providers", []):
-            if extra_id: providers.append(employees_map.get(extra_id, extra_id))
+        if p1: providers.append(str(employees_map.get(p1, p1)))
+        if p2: providers.append(str(employees_map.get(p2, p2)))
+        extra_providers = it.get("extra_providers") or []
+        if isinstance(extra_providers, list):
+            for extra_id in extra_providers:
+                if extra_id: providers.append(str(employees_map.get(extra_id, extra_id)))
         provider_name = ", ".join(providers) if providers else "—"
         provider_lines = len(wrap_text(provider_name, 14))
         num_lines = max(name_lines, provider_lines)
@@ -325,11 +359,12 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     c.setFont("Helvetica", 8)
 
     c.drawString(12, y, "Customer Name")
-    c.drawString(90, y, ": " + str(od.get("full_name", row.get("user_name", "—"))))
+    customer_display_name = str(od.get("full_name") or row.get("user_name") or "Valued Client")
+    c.drawString(90, y, ": " + customer_display_name)
     y -= 11
 
     c.drawString(12, y, "Mobile No")
-    c.drawString(90, y, ": " + str(phone_number))
+    c.drawString(90, y, ": " + str(phone_number or "—"))
     y -= 11
 
     c.drawString(12, y, "Wallet Balance")
@@ -367,14 +402,18 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     y -= 2
     c.setFont("Helvetica", 7.5)
     for it in items:
-        name_lines = wrap_text(it.get("name", ""), 18)
+        if not isinstance(it, dict):
+            continue
+        name_lines = wrap_text(it.get("name") or "Item", 18)
         providers = []
         p1 = it.get("service_provider")
         p2 = it.get("service_provider_2")
-        if p1: providers.append(employees_map.get(p1, p1))
-        if p2: providers.append(employees_map.get(p2, p2))
-        for extra_id in it.get("extra_providers", []):
-            if extra_id: providers.append(employees_map.get(extra_id, extra_id))
+        if p1: providers.append(str(employees_map.get(p1, p1)))
+        if p2: providers.append(str(employees_map.get(p2, p2)))
+        extra_providers = it.get("extra_providers") or []
+        if isinstance(extra_providers, list):
+            for extra_id in extra_providers:
+                if extra_id: providers.append(str(employees_map.get(extra_id, extra_id)))
         provider_name = ", ".join(providers) if providers else "—"
         provider_lines = wrap_text(provider_name, 14)
 
@@ -393,14 +432,23 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
             py -= 9
 
         # Draw values
-        price = float(it.get("price", 0))
-        disc_raw = float(it.get("discount", 0))
-        qty = float(it.get("quantity", it.get("qty", 1)))
-        disc_type = it.get("discount_type", "INR")
+        try:
+            price = float(it.get("price") or 0.0)
+        except:
+            price = 0.0
+        try:
+            disc_raw = float(it.get("discount") or 0.0)
+        except:
+            disc_raw = 0.0
+        try:
+            qty = float(it.get("quantity") or it.get("qty") or 1.0)
+        except:
+            qty = 1.0
+        disc_type = str(it.get("discount_type") or "INR")
         
         line_total_base = price * qty
         disc = (line_total_base * disc_raw / 100) if disc_type == "%" else disc_raw
-        total_val = max(0, line_total_base - disc)
+        total_val = max(0.0, line_total_base - disc)
 
         c.drawRightString(200, y - 8, f"{price:.2f}")
         c.drawRightString(224, y - 8, f"{disc:.0f}" if disc == int(disc) else f"{disc:.2f}")
@@ -416,15 +464,23 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     # Left Details
     ly = y - 10
     c.setFont("Helvetica", 7.5)
-    total_qty = sum(float(it.get("quantity", it.get("qty", 1))) for it in items)
+    total_qty = 0.0
+    for it in items:
+        if isinstance(it, dict):
+            try:
+                total_qty += float(it.get("quantity") or it.get("qty") or 1.0)
+            except:
+                total_qty += 1.0
     c.drawString(12, ly, f"Total Qty      : {total_qty:.0f}" if total_qty == int(total_qty) else f"Total Qty      : {total_qty:.2f}")
     ly -= 11
     c.drawString(12, ly, "Payment Mode :")
     ly -= 10
 
-    pay_method = od.get("payment_method", "Cash")
+    pay_method = str(od.get("payment_method") or "Cash")
     if split_payments:
-        pay_method = ", ".join([p.get("method", "Cash") for p in split_payments])
+        pay_methods = [str(p.get("method") or "Cash") for p in split_payments if isinstance(p, dict) and p.get("method")]
+        if pay_methods:
+            pay_method = ", ".join(pay_methods)
 
     pay_lines = wrap_text(pay_method, 16)
     for line in pay_lines:
@@ -464,8 +520,31 @@ def download_invoice(oid: str, user: dict = Depends(get_current_user)):
     buffer.seek(0)
     
     inv_id_hex = oid.replace("-", "")[:8].upper()
+    disp = "attachment" if download else "inline"
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="Jainil_Invoice_{inv_id_hex}.pdf"'}
+        headers={
+            "Content-Disposition": f'{disp}; filename="Jainil_Invoice_{inv_id_hex}.pdf"',
+            "Content-Type": "application/pdf"
+        }
     )
+
+@router.delete("/orders/{oid}/items/{item_idx}")
+def delete_order_item(oid: str, item_idx: int, user: dict = Depends(require_admin)):
+    res = supabase.table("orders").select("*").eq("id", oid).execute()
+    if not res.data:
+        raise HTTPException(404, "Order not found")
+    order = res.data[0]
+    od = order.get("order_data") or {}
+    items = od.get("items") or []
+    if item_idx < 0 or item_idx >= len(items):
+        raise HTTPException(400, "Invalid item index")
+
+    # Remove provider attribution from this item so commission is removed
+    items[item_idx]["service_provider"] = None
+    items[item_idx]["service_provider_2"] = None
+    items[item_idx]["extra_providers"] = []
+    od["items"] = items
+    supabase.table("orders").update({"order_data": od, "updated_at": now_iso()}).eq("id", oid).execute()
+    return {"ok": True, "message": "Service commission removed successfully"}

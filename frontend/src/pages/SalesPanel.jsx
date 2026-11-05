@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import {
   Phone, User, Calendar, MessageSquare, Plus, Search, Scissors,
   CheckCircle2, XCircle, ArrowRight, Clock, MapPin, Star, Bell, ArrowRightLeft, Trophy,
-  ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Trash2, Edit2
+  ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Trash2, Edit2, AlertCircle
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import BillingPanel from "@/components/BillingPanel";
@@ -158,6 +158,11 @@ export default function SalesPanel() {
   const [showTransferModal, setShowTransferModal] = useState(false);
   const [transferEmail, setTransferEmail] = useState("");
   const [transferTargetId, setTransferTargetId] = useState("");
+  const [transferLeadIds, setTransferLeadIds] = useState([]);
+  const [transferSearchQuery, setTransferSearchQuery] = useState("");
+  const [transferGradeFilter, setTransferGradeFilter] = useState("all");
+  const [showTransferLeadPicker, setShowTransferLeadPicker] = useState(false);
+  const [isTransferring, setIsTransferring] = useState(false);
   const [allEmployees, setAllEmployees] = useState([]);
   const [employeesLoading, setEmployeesLoading] = useState(false);
   const [visitForm, setVisitForm] = useState({ liked: null, serviceDays: 10, note: "" });
@@ -223,10 +228,13 @@ export default function SalesPanel() {
     }
   }, []);
 
+  const lastSyncRef = useRef(Date.now());
+
   const fetchLeads = useCallback(async () => {
     try {
       const res = await api.get("/leads");
       setLeads(res.data);
+      lastSyncRef.current = Date.now();
     } catch (err) {
       toast.error("Failed to load leads");
     }
@@ -271,24 +279,22 @@ export default function SalesPanel() {
       if (document.hidden) return; // Skip polling when tab is not visible/active
       fetchLeads();
       fetchStats();
-      fetchConsultations();
-    }, 30000); // Poll every 30s
+    }, 180000); // Poll every 3 minutes instead of 30s to prevent excessive DB egress
     return () => clearInterval(interval);
-  }, [fetchLeads, fetchStats, fetchConsultations]);
+  }, [fetchLeads, fetchStats]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
+      if (!document.hidden && Date.now() - lastSyncRef.current >= 60000) {
         fetchLeads();
         fetchStats();
-        fetchConsultations();
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [fetchLeads, fetchStats, fetchConsultations]);
+  }, [fetchLeads, fetchStats]);
 
   // --- Calling System ---
   const startCall = (leadToCall = null) => {
@@ -346,6 +352,7 @@ export default function SalesPanel() {
         next_followup_date: isNoFollowup ? null : (callForm.nextDate || null),
         next_followup_time: isNoFollowup ? null : (callForm.nextTime || null),
         converted_date: isConverted ? (callForm.convertedDate || new Date().toISOString().split("T")[0]) : null,
+        token_date: isToken ? (callForm.tokenReceivedDate || new Date().toISOString().split("T")[0]) : null,
         token_received_date: isToken ? (callForm.tokenReceivedDate || new Date().toISOString().split("T")[0]) : null,
         sale_amount: parseFloat(callForm.saleAmount) || null,
         pending_amount: isToken ? (parseFloat(callForm.pendingAmount) || 0) : null,
@@ -371,7 +378,9 @@ export default function SalesPanel() {
         const pendingStr = (isToken && callForm.pendingAmount) ? ("₹" + parseFloat(callForm.pendingAmount).toLocaleString("en-IN")) : "";
         
         const createdOrderId = callRes.data?.order_id;
-        const pdfLink = (hasPayment && createdOrderId) ? `https://jainilhairstudio.com/api/orders/${createdOrderId}/invoice` : "";
+        const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+        const origin = isLocal ? "https://jainilhairstudio.com" : window.location.origin;
+        const pdfLink = (hasPayment && createdOrderId) ? `${origin}/api/orders/${createdOrderId}/invoice` : "";
 
         const formatTimeAmPm = (tStr) => {
           if (!tStr) return "";
@@ -418,7 +427,9 @@ export default function SalesPanel() {
 
         invoiceMsg += "For any assistance or questions regarding your booking, please reach out to us.\n\n*Jainil Hair Studio*";
         
-        const phoneDigits = cleanPhone.length > 10 ? cleanPhone : ("91" + cleanPhone.slice(-10));
+        const phoneDigits = cleanPhone.length > 10 && cleanPhone.startsWith("91")
+          ? cleanPhone
+          : (cleanPhone.length > 10 ? cleanPhone : ("91" + cleanPhone.slice(-10)));
         const waUrl = "https://api.whatsapp.com/send?phone=" + phoneDigits + "&text=" + encodeURIComponent(invoiceMsg);
         
         try {
@@ -452,9 +463,20 @@ export default function SalesPanel() {
     }
   };
 
-  const openTransferModal = async () => {
-    setShowTransferModal(true);
+  const openTransferModal = async (leadIds = null) => {
+    let initialIds = [];
+    if (Array.isArray(leadIds) && leadIds.length > 0) {
+      initialIds = leadIds;
+    } else if (selectedLead?.id) {
+      initialIds = [selectedLead.id];
+    } else if (selectedLeadsForBulk.length > 0) {
+      initialIds = [...selectedLeadsForBulk];
+    }
+    setTransferLeadIds(initialIds);
     setTransferTargetId("");
+    setTransferSearchQuery("");
+    setShowTransferLeadPicker(initialIds.length === 0);
+    setShowTransferModal(true);
     setEmployeesLoading(true);
     try {
       const res = await api.get("/admin/employees");
@@ -473,16 +495,33 @@ export default function SalesPanel() {
   const handleTransfer = async (e) => {
     e.preventDefault();
     if (!transferTargetId) { toast.error("Please select an employee"); return; }
+    if (transferLeadIds.length === 0) { toast.error("Please select at least one lead to transfer"); return; }
+
+    setIsTransferring(true);
     try {
-      await api.post(`/leads/${selectedLead.id}/transfer`, { target_id: transferTargetId });
-      toast.success("Lead transferred successfully");
+      let res;
+      if (transferLeadIds.length === 1) {
+        res = await api.post(`/leads/${transferLeadIds[0]}/transfer`, { target_id: transferTargetId });
+      } else {
+        res = await api.post("/leads/bulk-transfer", { lead_ids: transferLeadIds, target_id: transferTargetId });
+      }
+      const targetEmp = allEmployees.find(emp => emp.id === transferTargetId);
+      const targetName = targetEmp?.name || res.data?.assigned_to || "selected staff";
+      toast.success(`Successfully transferred ${transferLeadIds.length} lead${transferLeadIds.length > 1 ? "s" : ""} to ${targetName}`);
       setShowTransferModal(false);
       setTransferTargetId("");
-      setSelectedLead(null);
+      setSelectedLeadsForBulk(prev => prev.filter(id => !transferLeadIds.includes(id)));
+      if (selectedLead && transferLeadIds.includes(selectedLead.id)) {
+        setSelectedLead(null);
+      }
+      setTransferLeadIds([]);
+      setShowTransferLeadPicker(false);
       fetchLeads();
       fetchStats();
     } catch (err) {
-      toast.error(err.response?.data?.detail || "Failed to transfer lead");
+      toast.error(err.response?.data?.detail || "Failed to transfer leads");
+    } finally {
+      setIsTransferring(false);
     }
   };
 
@@ -504,9 +543,15 @@ export default function SalesPanel() {
 
   const markConverted = async () => {
     try {
-      await api.patch(`/leads/${selectedLead.id}`, { status: "converted" });
+      const todayStr = new Date().toISOString().split("T")[0];
+      const nowIso = new Date().toISOString();
+      await api.patch(`/leads/${selectedLead.id}`, { 
+        status: "converted",
+        converted_date: todayStr,
+        converted_at: nowIso
+      });
       toast.success("Lead converted!");
-      setSelectedLead(null);
+      setSelectedLead(prev => prev ? ({ ...prev, status: "converted", converted_date: todayStr, converted_at: nowIso }) : null);
       fetchLeads();
       fetchStats();
     } catch (err) {
@@ -618,9 +663,65 @@ export default function SalesPanel() {
       total_sale_amount: lead.total_sale_amount || 0,
       pending_payment: lead.pending_payment || 0,
       token_received_date: lead.token_received_date || "",
-      converted_date: lead.converted_date || ""
+      converted_date: lead.converted_date ? String(lead.converted_date).slice(0, 10) : (getConvertedDate(lead) ? String(getConvertedDate(lead)).slice(0, 10) : "")
     });
     setShowEditLeadModal(true);
+  };
+
+  const getConvertedDate = (lead) => {
+    if (!lead) return null;
+    if (lead.converted_date) return lead.converted_date;
+    if (lead.converted_at) return lead.converted_at;
+    if (lead.data?.converted_date) return lead.data.converted_date;
+    if (lead.data?.converted_at) return lead.data.converted_at;
+
+    // Check payments array (lead.payments or lead.data?.payments)
+    const payments = lead.payments || lead.data?.payments || [];
+    if (Array.isArray(payments) && payments.length > 0) {
+      const closure = payments.find(p => p && (p.type === "closure" || p.type === "full")) || payments[payments.length - 1];
+      if (closure) {
+        if (closure.date) return closure.date;
+        if (closure.timestamp) return closure.timestamp;
+      }
+    }
+
+    // Check notes history
+    const notes = lead.notes || lead.data?.notes || [];
+    if (Array.isArray(notes) && notes.length > 0) {
+      for (const note of notes) {
+        const text = (typeof note === 'object' ? note?.text : String(note)) || "";
+        if (text.includes("Converted") || text.includes("Closure Amount") || text.includes("collected")) {
+          const m = text.match(/Date:\s*(\d{4}-\d{2}-\d{2})/);
+          if (m) return m[1];
+          if (note?.timestamp) return note.timestamp;
+        }
+      }
+    }
+
+    // Fallback to updated_at or created_at if converted/closed
+    if (["converted", "closed"].includes(lead.status?.toLowerCase()) || activeTab === "Converted") {
+      if (lead.updated_at) return lead.updated_at;
+      if (lead.created_at) return lead.created_at;
+    }
+
+    return null;
+  };
+
+  const formatLeadDate = (dateVal) => {
+    if (!dateVal) return "";
+    try {
+      const s = String(dateVal).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        return new Date(s).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' });
+      }
+      const d = new Date(s);
+      if (!isNaN(d.getTime())) {
+        return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+      }
+      return s;
+    } catch (e) {
+      return String(dateVal);
+    }
   };
 
   const formatTime = (sec) => {
@@ -716,7 +817,7 @@ export default function SalesPanel() {
 
     if (leadFilterStartDate) {
       filtered = filtered.filter(l => {
-        const dateToUse = ["Visit Scheduled", "Visited"].includes(activeTab) ? l.follow_up_date : l.created_at;
+        const dateToUse = activeTab === "Converted" ? (getConvertedDate(l) || l.created_at) : ["Visit Scheduled", "Visited"].includes(activeTab) ? l.follow_up_date : l.created_at;
         if (!dateToUse) return false;
         const leadDate = getLocalDateStr(dateToUse);
         return leadDate >= leadFilterStartDate;
@@ -725,19 +826,25 @@ export default function SalesPanel() {
     
     if (leadFilterEndDate) {
       filtered = filtered.filter(l => {
-        const dateToUse = ["Visit Scheduled", "Visited"].includes(activeTab) ? l.follow_up_date : l.created_at;
+        const dateToUse = activeTab === "Converted" ? (getConvertedDate(l) || l.created_at) : ["Visit Scheduled", "Visited"].includes(activeTab) ? l.follow_up_date : l.created_at;
         if (!dateToUse) return false;
         const leadDate = getLocalDateStr(dateToUse);
         return leadDate <= leadFilterEndDate;
       });
     }
 
-    // Sort by follow_up_date ascending for Visit Scheduled
+    // Sort by follow_up_date ascending for Visit Scheduled, or converted date descending for Converted
     if (activeTab === "Visit Scheduled") {
       filtered = filtered.sort((a, b) => {
         if (!a.follow_up_date) return 1;
         if (!b.follow_up_date) return -1;
         return new Date(a.follow_up_date) - new Date(b.follow_up_date);
+      });
+    } else if (activeTab === "Converted") {
+      filtered = filtered.sort((a, b) => {
+        const dA = getConvertedDate(a) || a.updated_at || a.created_at || 0;
+        const dB = getConvertedDate(b) || b.updated_at || b.created_at || 0;
+        return new Date(dB) - new Date(dA);
       });
     }
 
@@ -1031,19 +1138,36 @@ export default function SalesPanel() {
         {user && ["sales", "employee"].includes(user.role) && (
           <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center ${shiftCompleted ? 'bg-blue-50 text-blue-600 border border-blue-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
-                {shiftCompleted ? <CheckCircle2 size={20} /> : <Clock size={20} />}
+              <div className={`w-10 h-10 rounded-full flex items-center justify-center ${
+                !attendanceVerified
+                  ? 'bg-rose-50 text-rose-600 border border-rose-100'
+                  : shiftCompleted
+                  ? 'bg-blue-50 text-blue-600 border border-blue-100'
+                  : 'bg-emerald-50 text-emerald-600 border border-emerald-100'
+              }`}>
+                {!attendanceVerified ? <AlertCircle size={20} /> : shiftCompleted ? <CheckCircle2 size={20} /> : <Clock size={20} />}
               </div>
               <div>
                 <p className="text-sm font-bold text-gray-800">
-                  {shiftCompleted ? "Shift Completed" : "Shift In Progress"}
+                  {!attendanceVerified ? "Attendance Required" : shiftCompleted ? "Shift Completed" : "Shift In Progress"}
                 </p>
                 <p className="text-xs text-gray-500">
-                  {shiftCompleted ? "Your check-out has been verified for today." : "You are checked in. Don't forget to complete your shift at the end of the day."}
+                  {!attendanceVerified 
+                    ? "You haven't marked attendance today. Please complete camera face check-in."
+                    : shiftCompleted 
+                    ? "Your check-out has been verified for today." 
+                    : "You are checked in. Don't forget to complete your shift at the end of the day."}
                 </p>
               </div>
             </div>
-            {attendanceVerified && !shiftCompleted && (
+            {!attendanceVerified ? (
+              <button
+                onClick={() => { window.location.href = "/attendance-verify"; }}
+                className="bg-jainil-gold hover:bg-black text-white px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-colors shadow-sm flex items-center gap-1.5"
+              >
+                Verify Attendance Now &rarr;
+              </button>
+            ) : !shiftCompleted ? (
               <div className="flex items-center gap-4">
                 <RecessControls />
                 <button
@@ -1053,7 +1177,7 @@ export default function SalesPanel() {
                   Complete Shift
                 </button>
               </div>
-            )}
+            ) : null}
           </div>
         )}
 
@@ -1273,19 +1397,29 @@ export default function SalesPanel() {
                 </div>
                 
                 <div className="space-y-4">
-                  <div className="flex justify-between items-end mb-1">
-                    <span className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Monthly Target</span>
-                    <span className="text-[10px] font-bold text-gray-900">₹{(stats?.result?.monthly_sales || 0).toLocaleString("en-IN")} / ₹{(stats?.result?.monthly_target || 100000).toLocaleString("en-IN")}</span>
-                  </div>
-                  <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
-                    <div 
-                      className="gold-gradient h-full transition-all duration-1000"
-                      style={{ width: `${Math.min(100, ((stats?.result?.monthly_sales || 0) / (stats?.result?.monthly_target || 100000)) * 100)}%` }}
-                    />
-                  </div>
-                  <p className="text-center text-[9px] font-bold text-gray-400 uppercase tracking-widest">
-                    {Math.round(((stats?.result?.monthly_sales || 0) / (stats?.result?.monthly_target || 100000)) * 100)}% achieved this month
-                  </p>
+                  {(() => {
+                    const currentMonthlyTarget = Number(stats?.result?.monthly_target) || Number(user?.monthly_target) || 100000;
+                    const currentMonthlySales = stats?.result?.monthly_sales || 0;
+                    const targetAchievedPercent = currentMonthlyTarget > 0 ? Math.round((currentMonthlySales / currentMonthlyTarget) * 100) : 0;
+                    const targetBarWidth = currentMonthlyTarget > 0 ? Math.min(100, Math.round((currentMonthlySales / currentMonthlyTarget) * 100)) : 0;
+                    return (
+                      <>
+                        <div className="flex justify-between items-end mb-1">
+                          <span className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Monthly Target</span>
+                          <span className="text-[10px] font-bold text-gray-900">₹{currentMonthlySales.toLocaleString("en-IN")} / ₹{currentMonthlyTarget.toLocaleString("en-IN")}</span>
+                        </div>
+                        <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
+                          <div 
+                            className="gold-gradient h-full transition-all duration-1000"
+                            style={{ width: `${targetBarWidth}%` }}
+                          />
+                        </div>
+                        <p className="text-center text-[9px] font-bold text-gray-400 uppercase tracking-widest">
+                          {targetAchievedPercent}% achieved this month
+                        </p>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </div>
@@ -1364,36 +1498,64 @@ export default function SalesPanel() {
                   )}
                 </div>
                 
-                {activeTab === "Retargeting" && (
-                  <div className="flex gap-2">
-                    <select 
-                      value={retargetingStatusFilter}
-                      onChange={e => setRetargetingStatusFilter(e.target.value)}
-                      className="bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs font-bold text-gray-500"
+                {/* Bulk Actions & Transfer Controls */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {selectedLeadsForBulk.length > 0 ? (
+                    <div className="flex items-center gap-2 bg-amber-50 border border-amber-200 text-amber-900 px-3 py-1.5 rounded-xl animate-fade-in shadow-2xs">
+                      <span className="text-xs font-bold">{selectedLeadsForBulk.length} selected</span>
+                      <button
+                        onClick={() => openTransferModal(selectedLeadsForBulk)}
+                        className="bg-amber-600 text-white px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5 hover:bg-amber-700 transition-colors shadow-2xs cursor-pointer"
+                      >
+                        <ArrowRightLeft size={13} /> Transfer Selected ({selectedLeadsForBulk.length})
+                      </button>
+                      <button
+                        onClick={() => setShowBulkModal(true)}
+                        className="bg-emerald-600 text-white px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5 hover:bg-emerald-700 transition-colors shadow-2xs cursor-pointer"
+                      >
+                        <MessageSquare size={13} /> WhatsApp ({selectedLeadsForBulk.length})
+                      </button>
+                      <button
+                        onClick={() => setSelectedLeadsForBulk([])}
+                        className="text-gray-400 hover:text-gray-600 text-xs font-medium underline cursor-pointer"
+                      >
+                        Deselect
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => openTransferModal([])}
+                      className="border border-amber-300 text-amber-700 bg-amber-50/80 hover:bg-amber-100 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                      title="Transfer multiple leads at once"
                     >
-                      <option value="all">All Recycle Status</option>
-                      <option value="recycled">Recycled Only</option>
-                      <option value="dead">Dead Only</option>
-                    </select>
-                    <select 
-                      value={retargetingGradeFilter}
-                      onChange={e => setRetargetingGradeFilter(e.target.value)}
-                      className="bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs font-bold text-gray-500"
-                    >
-                      <option value="all">All Grades</option>
-                      <option value="Hot">Hot Only</option>
-                      <option value="Warm">Warm Only</option>
-                      <option value="Cold">Cold Only</option>
-                    </select>
-                    <button 
-                      onClick={() => setShowBulkModal(true)}
-                      disabled={selectedLeadsForBulk.length === 0}
-                      className="bg-jainil-gold text-white px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-2 hover:bg-black disabled:opacity-50 disabled:hover:bg-jainil-gold transition-colors"
-                    >
-                      <MessageSquare size={14} /> Bulk WhatsApp ({selectedLeadsForBulk.length})
+                      <ArrowRightLeft size={13} /> Transfer Leads
                     </button>
-                  </div>
-                )}
+                  )}
+
+                  {activeTab === "Retargeting" && (
+                    <div className="flex gap-2">
+                      <select 
+                        value={retargetingStatusFilter}
+                        onChange={e => setRetargetingStatusFilter(e.target.value)}
+                        className="bg-white border border-gray-200 rounded-lg px-3 py-1.5 text-xs font-bold text-gray-500"
+                      >
+                        <option value="all">All Recycle Status</option>
+                        <option value="recycled">Recycled Only</option>
+                        <option value="dead">Dead Only</option>
+                      </select>
+                      <select 
+                        value={retargetingGradeFilter}
+                        onChange={e => setRetargetingGradeFilter(e.target.value)}
+                        className="bg-white border border-gray-200 rounded-lg px-3 py-1.5 text-xs font-bold text-gray-500"
+                      >
+                        <option value="all">All Grades</option>
+                        <option value="Hot">Hot Only</option>
+                        <option value="Warm">Warm Only</option>
+                        <option value="Cold">Cold Only</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
               </div>
               
               <div className="flex items-center gap-3">
@@ -1416,16 +1578,15 @@ export default function SalesPanel() {
               <table className="w-full text-sm text-left">
                 <thead>
                   <tr className="text-[10px] text-gray-400 uppercase bg-gray-50/80 backdrop-blur-sm border-b border-gray-100">
-                    {activeTab === "Retargeting" && (
-                      <th className="px-6 py-4 text-center">
-                        <input 
-                          type="checkbox" 
-                          onChange={selectAllFiltered}
-                          className="rounded border-gray-300 text-gray-900 focus:ring-gray-900"
-                          checked={selectedLeadsForBulk.length > 0 && selectedLeadsForBulk.length === getFilteredLeads().length}
-                        />
-                      </th>
-                    )}
+                    <th className="w-12 px-4 py-4 text-center">
+                      <input 
+                        type="checkbox" 
+                        onChange={selectAllFiltered}
+                        className="rounded border-gray-300 text-gray-900 focus:ring-gray-900 cursor-pointer"
+                        checked={selectedLeadsForBulk.length > 0 && selectedLeadsForBulk.length === getFilteredLeads().length}
+                        title="Select all visible leads"
+                      />
+                    </th>
                     <th className="px-6 py-4 tracking-widest font-bold">Client Information</th>
                     <th className="px-6 py-4 tracking-widest font-bold">Direct Contact</th>
                     <th className="px-6 py-4 tracking-widest font-bold">{activeTab === "Converted" ? "Converted Date" : activeTab === "Visited" ? "Last Visited Date" : "Next Follow-up"}</th>
@@ -1453,17 +1614,15 @@ export default function SalesPanel() {
                       key={lead.id}
                       className={`group cursor-pointer transition-all duration-300 hover:bg-gray-50/80 ${getLeadRowClass(lead)}`}
                     >
-                      {activeTab === "Retargeting" && (
-                        <td className="px-6 py-5 text-center">
-                          <input 
-                            type="checkbox" 
-                            checked={selectedLeadsForBulk.includes(lead.id)}
-                            onChange={() => toggleLeadSelection(lead.id)}
-                            className="rounded border-gray-300 text-gray-900 focus:ring-gray-900"
-                            onClick={e => e.stopPropagation()}
-                          />
-                        </td>
-                      )}
+                      <td className="w-12 px-4 py-5 text-center">
+                        <input 
+                          type="checkbox" 
+                          checked={selectedLeadsForBulk.includes(lead.id)}
+                          onChange={() => toggleLeadSelection(lead.id)}
+                          className="rounded border-gray-300 text-gray-900 focus:ring-gray-900 cursor-pointer"
+                          onClick={e => e.stopPropagation()}
+                        />
+                      </td>
                       <td className="px-6 py-5" onClick={() => setSelectedLead(lead)}>
                         <div className="flex items-center gap-3">
                           <div className="relative group/star">
@@ -1530,18 +1689,21 @@ export default function SalesPanel() {
                       </td>
                       <td className="px-6 py-5">
                         <div className="flex flex-col">
-                          {lead.status === "converted" && (lead.converted_date || lead.converted_at) ? (
+                          {activeTab === "Converted" || ["converted", "closed"].includes(lead.status?.toLowerCase()) ? (
                             <span className="text-emerald-700 font-bold">
-                              {lead.converted_date ? new Date(lead.converted_date).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' }) : new Date(lead.converted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                              {(() => {
+                                const cDate = getConvertedDate(lead);
+                                return cDate ? formatLeadDate(cDate) : "Converted";
+                              })()}
                             </span>
                           ) : activeTab === "Visited" ? (
                             <span className="text-indigo-700 font-bold">
-                              {lead.data?.visited_date ? new Date(lead.data.visited_date).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' }) : (lead.updated_at ? new Date(lead.updated_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : "Unknown")}
+                              {lead.data?.visited_date ? formatLeadDate(lead.data.visited_date) : (lead.updated_at ? formatLeadDate(lead.updated_at) : "Unknown")}
                             </span>
                           ) : (
-                            <span className="text-gray-900 font-bold">{lead.follow_up_date ? new Date(lead.follow_up_date).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' }) : "Not Scheduled"}</span>
+                            <span className="text-gray-900 font-bold">{lead.follow_up_date ? formatLeadDate(lead.follow_up_date) : "Not Scheduled"}</span>
                           )}
-                          {lead.follow_up_time && lead.status !== "converted" && activeTab !== "Visited" && (
+                          {lead.follow_up_time && !["converted", "closed"].includes(lead.status?.toLowerCase()) && activeTab !== "Converted" && activeTab !== "Visited" && (
                             <div className="flex items-center gap-1 text-[10px] text-gray-400 font-bold uppercase mt-1 tracking-wider">
                               <Clock size={10} /> {lead.follow_up_time} • {lead.follow_up_type || "Call"}
                             </div>
@@ -1610,7 +1772,7 @@ export default function SalesPanel() {
                   ))}
                   {getFilteredLeads().length === 0 && (
                     <tr>
-                      <td colSpan={["Retargeting", "Token Received", "Converted"].includes(activeTab) ? 8 : 6} className="px-6 py-20 text-center">
+                      <td colSpan={activeTab === "Token Received" ? 9 : activeTab === "Converted" ? 8 : 7} className="px-6 py-20 text-center">
                         <div className="flex flex-col items-center">
                           <div className="p-4 bg-gray-50 rounded-full mb-4">
                             <Search size={32} className="text-gray-300" />
@@ -1825,6 +1987,15 @@ export default function SalesPanel() {
                       )}
                     </div>
                   </div>
+
+                  {["converted", "closed"].includes(selectedLead.status?.toLowerCase()) && (
+                    <div>
+                      <label className="text-xs text-gray-400 uppercase tracking-wide">Converted Date</label>
+                      <p className="font-semibold text-emerald-700 mt-1">
+                        {formatLeadDate(getConvertedDate(selectedLead)) || "Not Recorded"}
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500 mb-4 border-b pb-2">Activity & Comments History</h3>
@@ -2244,8 +2415,8 @@ export default function SalesPanel() {
                       )}
 
                       <button
-                        onClick={() => openTransferModal()}
-                        className="w-full border-2 border-dashed border-gray-300 text-gray-500 py-2 rounded-lg text-sm font-medium hover:bg-gray-50 hover:border-gray-400 transition-all flex items-center justify-center gap-2"
+                        onClick={() => openTransferModal([selectedLead.id])}
+                        className="w-full border-2 border-dashed border-gray-300 text-gray-500 py-2 rounded-lg text-sm font-medium hover:bg-gray-50 hover:border-gray-400 transition-all flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <ArrowRightLeft size={16} /> Transfer Lead
                       </button>
@@ -2260,25 +2431,237 @@ export default function SalesPanel() {
         </div>
       )}
 
-      {/* TRANSFER MODAL */}
+      {/* TRANSFER MODAL (SINGLE OR MULTIPLE LEADS) */}
       {showTransferModal && (
-        <div className="fixed inset-0 z-[1050] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl p-6">
+        <div className="fixed inset-0 z-[1050] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl p-6 border border-gray-100 flex flex-col max-h-[90vh]">
             {/* Header */}
-            <div className="flex items-center gap-3 mb-1">
-              <div className="w-10 h-10 rounded-full bg-amber-50 flex items-center justify-center">
-                <ArrowRightLeft size={18} className="text-amber-600" />
+            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-amber-50 flex items-center justify-center text-amber-600">
+                  <ArrowRightLeft size={19} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">
+                    {transferLeadIds.length > 1
+                      ? `Transfer ${transferLeadIds.length} Leads`
+                      : transferLeadIds.length === 1
+                      ? "Transfer Lead"
+                      : "Transfer Leads"}
+                  </h3>
+                  <p className="text-xs text-gray-400">
+                    {transferLeadIds.length > 0
+                      ? `Reassign ${transferLeadIds.length} lead${transferLeadIds.length > 1 ? "s" : ""} to another team member`
+                      : "Select leads and a staff member to reassign"}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-base font-bold text-gray-900">Transfer Lead</h3>
-                <p className="text-xs text-gray-400">{selectedLead?.name}</p>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowTransferModal(false);
+                  setTransferTargetId("");
+                  setTransferLeadIds([]);
+                  setShowTransferLeadPicker(false);
+                }}
+                className="w-8 h-8 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 flex items-center justify-center text-base cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
-            <p className="text-sm text-gray-500 mb-5 mt-3">Select a staff member to reassign this lead to.</p>
 
-            <form onSubmit={handleTransfer} className="space-y-4">
+            <form onSubmit={handleTransfer} className="space-y-4 pt-4 overflow-y-auto flex-1 pr-1">
+              {/* Selected Leads Chips */}
               <div>
-                <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Assign To</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider">
+                    Selected Leads ({transferLeadIds.length})
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowTransferLeadPicker(!showTransferLeadPicker)}
+                      className="text-xs text-amber-600 hover:text-amber-800 font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      {showTransferLeadPicker ? "▲ Hide Picker" : "+ Select More Leads"}
+                    </button>
+                    {transferLeadIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setTransferLeadIds([])}
+                        className="text-[11px] text-gray-400 hover:text-red-500 underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {transferLeadIds.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 bg-gray-50 border border-gray-200 rounded-xl">
+                    {transferLeadIds.map(id => {
+                      const ld = leads.find(l => l.id === id);
+                      return (
+                        <span
+                          key={id}
+                          className="inline-flex items-center gap-1.5 bg-white border border-gray-200 text-gray-800 text-xs px-2.5 py-1 rounded-lg font-medium shadow-2xs"
+                        >
+                          <span className="truncate max-w-[130px] font-semibold">{ld?.name || "Lead"}</span>
+                          {ld?.phone && (
+                            <span className="text-[10px] text-gray-400 font-mono">
+                              ({ld.phone.slice(-4)})
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setTransferLeadIds(prev => prev.filter(x => x !== id))}
+                            className="text-gray-400 hover:text-red-600 font-bold ml-0.5 text-sm leading-none cursor-pointer"
+                            title="Remove from transfer"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="p-3 bg-amber-50/70 border border-dashed border-amber-300 rounded-xl text-xs text-amber-800 flex items-center justify-between">
+                    <span>No leads selected yet. Use the picker below to choose leads to transfer.</span>
+                    {!showTransferLeadPicker && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTransferLeadPicker(true)}
+                        className="font-bold underline text-amber-900 cursor-pointer ml-2"
+                      >
+                        Select Leads
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Lead Picker (Expandable / Searchable) */}
+              {showTransferLeadPicker && (
+                <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl space-y-2.5 animate-fade-in">
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <Search size={14} className="absolute left-2.5 top-2.5 text-gray-400" />
+                      <input
+                        type="text"
+                        placeholder="Search leads by name, phone, branch..."
+                        value={transferSearchQuery}
+                        onChange={e => setTransferSearchQuery(e.target.value)}
+                        className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                    </div>
+                    <select
+                      value={transferGradeFilter}
+                      onChange={e => setTransferGradeFilter(e.target.value)}
+                      className="bg-white border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-gray-600 focus:outline-none"
+                    >
+                      <option value="all">All Grades</option>
+                      <option value="Hot">Hot</option>
+                      <option value="Warm">Warm</option>
+                      <option value="Cold">Cold</option>
+                    </select>
+                  </div>
+
+                  {(() => {
+                    const q = transferSearchQuery.toLowerCase().trim();
+                    const availableLeads = sectionLeads.filter(l => {
+                      if (transferGradeFilter !== "all" && l.grade !== transferGradeFilter) return false;
+                      if (!q) return true;
+                      return (
+                        (l.name && l.name.toLowerCase().includes(q)) ||
+                        (l.phone && l.phone.includes(q)) ||
+                        (l.branch && l.branch.toLowerCase().includes(q)) ||
+                        (l.status && l.status.toLowerCase().includes(q))
+                      );
+                    });
+                    const allAvailableSelected = availableLeads.length > 0 && availableLeads.every(l => transferLeadIds.includes(l.id));
+
+                    return (
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] text-gray-400 mb-1 px-1">
+                          <span>{availableLeads.length} leads found</span>
+                          {availableLeads.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const availIds = availableLeads.map(l => l.id);
+                                if (allAvailableSelected) {
+                                  setTransferLeadIds(prev => prev.filter(id => !availIds.includes(id)));
+                                } else {
+                                  setTransferLeadIds(prev => Array.from(new Set([...prev, ...availIds])));
+                                }
+                              }}
+                              className="text-amber-600 hover:text-amber-700 font-bold underline cursor-pointer"
+                            >
+                              {allAvailableSelected ? "Deselect All Visible" : `Select All Visible (${availableLeads.length})`}
+                            </button>
+                          )}
+                        </div>
+                        <div className="max-h-44 overflow-y-auto divide-y divide-gray-100 bg-white border border-gray-200 rounded-lg shadow-2xs">
+                          {availableLeads.length === 0 ? (
+                            <div className="p-4 text-center text-xs text-gray-400">No matching leads found</div>
+                          ) : (
+                            availableLeads.map(lead => {
+                              const isChecked = transferLeadIds.includes(lead.id);
+                              return (
+                                <label
+                                  key={lead.id}
+                                  className={`flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-amber-50/40 transition-colors ${
+                                    isChecked ? "bg-amber-50/70" : ""
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() => {
+                                        setTransferLeadIds(prev =>
+                                          prev.includes(lead.id)
+                                            ? prev.filter(id => id !== lead.id)
+                                            : [...prev, lead.id]
+                                        );
+                                      }}
+                                      className="rounded border-gray-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-gray-900 truncate">{lead.name}</p>
+                                      <p className="text-[10px] text-gray-400 font-mono">{lead.phone}</p>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {lead.grade && (
+                                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider ${
+                                        lead.grade === "Hot" ? "bg-red-50 text-red-600 border border-red-100" :
+                                        lead.grade === "Warm" ? "bg-orange-50 text-orange-600 border border-orange-100" :
+                                        "bg-blue-50 text-blue-600 border border-blue-100"
+                                      }`}>
+                                        {lead.grade}
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-gray-500 uppercase font-medium bg-gray-100 px-1.5 py-0.5 rounded">
+                                      {lead.status || "new"}
+                                    </span>
+                                  </div>
+                                </label>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* Assign To Employee */}
+              <div>
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">
+                  Assign To Staff Member
+                </label>
                 {employeesLoading ? (
                   <div className="w-full border border-gray-200 rounded-xl p-3 text-sm text-gray-400 animate-pulse">
                     Loading employees...
@@ -2288,12 +2671,12 @@ export default function SalesPanel() {
                     required
                     value={transferTargetId}
                     onChange={e => setTransferTargetId(e.target.value)}
-                    className="w-full border border-gray-300 rounded-xl p-3 text-sm focus:ring-2 focus:ring-jainil-gold focus:outline-none bg-white"
+                    className="w-full border border-gray-300 rounded-xl p-3 text-sm focus:ring-2 focus:ring-amber-500 focus:outline-none bg-white font-medium cursor-pointer"
                   >
                     <option value="">— Select employee —</option>
                     {allEmployees.map(emp => (
                       <option key={emp.id} value={emp.id}>
-                        {emp.name} ({emp.role})
+                        {emp.name} ({emp.role}){emp.branch ? ` • ${emp.branch}` : ""}
                       </option>
                     ))}
                     {allEmployees.length === 0 && (
@@ -2303,20 +2686,36 @@ export default function SalesPanel() {
                 )}
               </div>
 
-              <div className="flex gap-3 pt-2">
+              {/* Action buttons */}
+              <div className="flex gap-3 pt-3">
                 <button
                   type="button"
-                  onClick={() => { setShowTransferModal(false); setTransferTargetId(""); }}
-                  className="flex-1 px-4 py-2.5 text-sm font-bold text-gray-500 bg-gray-100 rounded-xl hover:bg-gray-200 transition-colors"
+                  onClick={() => {
+                    setShowTransferModal(false);
+                    setTransferTargetId("");
+                    setTransferLeadIds([]);
+                    setShowTransferLeadPicker(false);
+                  }}
+                  className="flex-1 px-4 py-2.5 text-sm font-bold text-gray-500 bg-gray-100 rounded-xl hover:bg-gray-200 transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={!transferTargetId || employeesLoading}
-                  className="flex-1 px-4 py-2.5 text-sm font-bold text-white bg-gray-900 rounded-xl hover:bg-black transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  disabled={!transferTargetId || transferLeadIds.length === 0 || isTransferring || employeesLoading}
+                  className="flex-1 px-4 py-2.5 text-sm font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-sm cursor-pointer"
                 >
-                  Transfer Now
+                  {isTransferring ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      Transferring...
+                    </>
+                  ) : (
+                    <>
+                      <ArrowRightLeft size={16} />
+                      Transfer {transferLeadIds.length > 0 ? `${transferLeadIds.length} Lead${transferLeadIds.length > 1 ? "s" : ""}` : "Now"}
+                    </>
+                  )}
                 </button>
               </div>
             </form>
@@ -2718,7 +3117,7 @@ export default function SalesPanel() {
                       <label className="block text-[10px] font-bold text-gray-400 uppercase mb-2 tracking-widest">Converted Date</label>
                       <input
                         type="date"
-                        value={editLeadForm.converted_date || ""}
+                        value={editLeadForm.converted_date ? String(editLeadForm.converted_date).slice(0, 10) : ""}
                         onChange={e => setEditLeadForm({...editLeadForm, converted_date: e.target.value})}
                         className="w-full border border-gray-100 bg-gray-50/50 rounded-xl p-3 text-sm focus:ring-2 focus:ring-gray-900 focus:outline-none transition-all"
                       />
@@ -2881,8 +3280,8 @@ export default function SalesPanel() {
                     const dateStr = `${calendarYear}-${calendarMonth.toString().padStart(2, '0')}-${d.toString().padStart(2, '0')}`;
                     const req = leaveRequests.find(r => r.date === dateStr);
                     const isApproved = myLeaves.includes(dateStr) || req?.status === "approved";
-                    const isPendingSuper = req?.status === "pending";
-                    const isPendingBranch = req?.status === "super_approved";
+                    const isPendingBranch = req?.status === "pending";
+                    const isPendingSuper = req?.status === "branch_approved" || req?.status === "super_approved";
                     const isRejected = req?.status === "rejected";
                     
                     const isToday = dateStr === todayStr;
@@ -2895,13 +3294,13 @@ export default function SalesPanel() {
                       bgClass = "bg-emerald-50 text-emerald-700 hover:bg-emerald-100/80 border-emerald-200";
                       label = "On Leave";
                       labelClass = "text-emerald-500 bg-emerald-100/50";
-                    } else if (isPendingSuper) {
-                      bgClass = "bg-amber-50 text-amber-700 hover:bg-amber-100/80 border-amber-200";
-                      label = "Pending Super";
-                      labelClass = "text-amber-600 bg-amber-100/50";
                     } else if (isPendingBranch) {
-                      bgClass = "bg-orange-50 text-orange-700 hover:bg-orange-100/80 border-orange-200";
+                      bgClass = "bg-amber-50 text-amber-700 hover:bg-amber-100/80 border-amber-200";
                       label = "Pending Branch";
+                      labelClass = "text-amber-600 bg-amber-100/50";
+                    } else if (isPendingSuper) {
+                      bgClass = "bg-orange-50 text-orange-700 hover:bg-orange-100/80 border-orange-200";
+                      label = "Pending Super";
                       labelClass = "text-orange-600 bg-orange-100/50";
                     } else if (isRejected) {
                       bgClass = "bg-rose-50 text-rose-700 hover:bg-rose-100/80 border-rose-200";

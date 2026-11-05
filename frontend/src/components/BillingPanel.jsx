@@ -605,21 +605,34 @@ export default function BillingPanel({ leads, initialClientName = "", initialCon
         const totalDiscount = (Number(discountAmt) || 0) + totalItemDiscount;
 
         const payload = {
-          items: lineItems.map(item => ({
-            product_id: item.item_id,
-            quantity: item.qty,
-            package_id: item.package_id || null,
-            service_provider: item.service_provider || null,
-            extra_providers: (item.extra_providers || []).filter(Boolean),
-            discount: Number(item.discount) || 0,
-            discount_type: item.discount_type || "INR",
-            is_wigfitting_done: Boolean(item.is_wigfitting_done),
-            name: item.item_name || "",
-            price: item.price || 0,
-            type: item.type || "Service",
-            is_service: item.type === "Service",
-            category: item.category || "",
-          })),
+          items: lineItems.map(item => {
+            const qty = Number(item.qty) || 1;
+            const price = Number(item.price) || 0;
+            let disc = Number(item.discount) || 0;
+            if (item.discount_type === "%") {
+              disc = (price * qty) * (disc / 100);
+            }
+            const lineTotal = Math.max(0, (price * qty) - disc);
+            const providerEmp = serviceEmployees.find(e => e.id === item.service_provider);
+
+            return {
+              product_id: item.item_id,
+              quantity: qty,
+              package_id: item.package_id || null,
+              service_provider: item.service_provider || null,
+              service_provider_name: providerEmp ? providerEmp.name : undefined,
+              extra_providers: (item.extra_providers || []).filter(Boolean),
+              discount: Number(item.discount) || 0,
+              discount_type: item.discount_type || "INR",
+              line_total: lineTotal,
+              is_wigfitting_done: Boolean(item.is_wigfitting_done),
+              name: item.item_name || "",
+              price: price,
+              type: item.type || "Service",
+              is_service: item.type === "Service",
+              category: item.category || "",
+            };
+          }),
           full_name: clientName,
           phone: contactNumber,
           total: totalAmount,
@@ -1361,15 +1374,32 @@ export default function BillingPanel({ leads, initialClientName = "", initialCon
                 </button>
                 <button
                   onClick={() => {
+                    if (!lastOrderId) {
+                      toast.error("Please generate or save a bill first.");
+                      return;
+                    }
                     const cleanPhone = (lastOrderPhone || "").replace(/[^0-9]/g, "");
                     if (!cleanPhone || cleanPhone.length < 10) {
                       toast.error("Invalid phone number for WhatsApp sharing.");
                       return;
                     }
-                    const nameToUse = lastOrderClientName || "Client";
-                    const invoiceUrl = `${window.location.origin}/api/orders/${lastOrderId}/invoice`;
-                    const msg = `Hi ${nameToUse}! Thank you for visiting Jainil Hair Studio. Here is your invoice: ${invoiceUrl}`;
-                    const waUrl = `https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msg)}`;
+                    const nameToUse = lastOrderClientName || "Valued Client";
+                    const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+                    const origin = isLocal ? "https://jainilhairstudio.com" : window.location.origin;
+                    const invoiceUrl = `${origin}/api/orders/${lastOrderId}/invoice`;
+
+                    const phoneDigits = cleanPhone.length > 10 && cleanPhone.startsWith("91")
+                      ? cleanPhone
+                      : (cleanPhone.length > 10 ? cleanPhone : `91${cleanPhone.slice(-10)}`);
+
+                    const msg = `*JAINIL HAIR STUDIO — INVOICE*\n\n` +
+                      `Dear ${nameToUse},\n` +
+                      `Thank you for visiting Jainil Hair Studio!\n\n` +
+                      `📄 *View / Download Your Invoice:* \n${invoiceUrl}\n\n` +
+                      `For any queries or assistance, please feel free to reach out to us.\n\n` +
+                      `*Jainil Hair Studio*`;
+
+                    const waUrl = `https://api.whatsapp.com/send?phone=${phoneDigits}&text=${encodeURIComponent(msg)}`;
                     window.open(waUrl, "_blank");
                   }}
                   className="py-3 bg-emerald-600 text-white font-bold uppercase tracking-wider text-xs rounded-xl hover:bg-emerald-700 transition-colors flex items-center justify-center gap-1.5 shadow-sm"

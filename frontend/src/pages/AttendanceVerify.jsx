@@ -25,11 +25,15 @@ export default function AttendanceVerify() {
   };
 
   const capture = useCallback(() => {
-    const imageSrc = webcamRef.current.getScreenshot();
-    if (imageSrc) {
-      setImgSrc(imageSrc);
-    } else {
-      toast.error("Failed to capture image. Please ensure camera permissions are granted.");
+    try {
+      const imageSrc = webcamRef.current?.getScreenshot();
+      if (imageSrc) {
+        setImgSrc(imageSrc);
+      } else {
+        toast.error("Failed to capture image. Please ensure camera permissions are granted.");
+      }
+    } catch (e) {
+      toast.error("Camera is initializing. Please wait a moment and try again.");
     }
   }, [webcamRef]);
 
@@ -41,23 +45,20 @@ export default function AttendanceVerify() {
     if (!imgSrc) return;
     
     setLoading(true);
-    
-    // Request geolocation
-    if (!navigator.geolocation) {
-      toast.error("Geolocation is not supported by your browser.");
-      setLoading(false);
-      return;
-    }
 
     const handleProceed = async (latitude = null, longitude = null) => {
       try {
-        await api.post(isCheckout ? "/attendance/checkout" : "/attendance/verify", { 
+        const res = await api.post(isCheckout ? "/attendance/checkout" : "/attendance/verify", { 
           photo_base64: imgSrc,
           latitude,
           longitude
         });
+        toast.success(res.data?.message || (isCheckout ? "Shift completion verified successfully!" : "Attendance verified successfully!"));
       } catch (err) {
-        console.warn("Backend attendance verify warning:", err);
+        const errMsg = err.response?.data?.detail || err.response?.data?.message || "Failed to record attendance";
+        toast.error(errMsg);
+        setLoading(false);
+        return;
       }
       
       try {
@@ -65,7 +66,6 @@ export default function AttendanceVerify() {
       } catch {}
       
       sessionStorage.setItem("attendance_verified", "true");
-      toast.success(isCheckout ? "Shift completion verified successfully!" : "Verified successfully!");
       
       const destination = locationState.state?.from?.pathname || (user?.role === "admin" ? "/admin" : (user?.role === "service" ? "/service-panel" : (user?.role === "receptionist" ? "/receptionist-panel" : "/sales-panel")));
       nav(destination, { replace: true });

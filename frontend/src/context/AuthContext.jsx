@@ -12,23 +12,31 @@ export function AuthProvider({ children }) {
   const [recessEndTime, setRecessEndTime] = useState(null);
 
   const checkAttendance = async (userObj) => {
-    // Allow seamless access without timing/attendance blockages
-    setAttendanceVerified(true);
-    if (!userObj || !["sales", "service", "employee"].includes(userObj.role)) {
+    if (!userObj || !["sales", "service", "employee", "receptionist"].includes(userObj.role)) {
+      setAttendanceVerified(true);
       setShiftCompleted(false);
       return true;
     }
     try {
       const { data } = await api.get("/attendance/today");
-      setShiftCompleted(data.shift_completed || false);
+      const isVer = Boolean(data.verified);
+      setAttendanceVerified(isVer);
+      if (isVer) {
+        sessionStorage.setItem("attendance_verified", "true");
+      } else {
+        sessionStorage.removeItem("attendance_verified");
+      }
+      setShiftCompleted(Boolean(data.shift_completed));
       setRecessStartTime(data.recess_start_time || null);
       setRecessEndTime(data.recess_end_time || null);
-      return true;
+      return isVer;
     } catch {
+      setAttendanceVerified(false);
+      sessionStorage.removeItem("attendance_verified");
       setShiftCompleted(false);
       setRecessStartTime(null);
       setRecessEndTime(null);
-      return true;
+      return false;
     }
   };
 
@@ -64,7 +72,10 @@ export function AuthProvider({ children }) {
   const logout = async () => {
     try { await api.post("/auth/logout"); } catch {}
     localStorage.removeItem("jainil_token");
+    sessionStorage.removeItem("attendance_verified");
     setUser(null);
+    setAttendanceVerified(false);
+    setShiftCompleted(false);
   };
 
   return (

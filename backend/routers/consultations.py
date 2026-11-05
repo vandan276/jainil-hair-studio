@@ -2,9 +2,26 @@ from fastapi import APIRouter, Depends, HTTPException
 from typing import Optional
 from pydantic import BaseModel
 from ..db import supabase
-from ..utils import require_admin, require_employee, new_id, now_iso, unpack_data
+from ..utils import (
+    require_admin, require_employee, new_id, now_iso, unpack_data,
+    cache_get, cache_set, cache_bust, cache_bust_prefix
+)
 
 router = APIRouter(tags=["consultations"])
+
+
+def _fetch_consultations_cached() -> list:
+    cached = cache_get("consultations_all")
+    if cached is not None:
+        return [dict(c) for c in cached]
+    try:
+        res = supabase.table("consultations").select("*").order("created_at", desc=True).limit(500).execute()
+        data = unpack_data(res.data or [])
+        cache_set("consultations_all", data, ttl=60)
+        return [dict(c) for c in data]
+    except Exception:
+        return []
+
 
 @router.post("/consultations")
 def create_consultation(data: dict, user: dict = Depends(require_employee)):
@@ -18,6 +35,7 @@ def create_consultation(data: dict, user: dict = Depends(require_employee)):
         "created_at": now_iso()
     }
     supabase.table("consultations").insert(doc).execute()
+    cache_bust("consultations_all")
     
     # Update or create lead
     phone = data.get("phone", "")
@@ -56,24 +74,18 @@ def create_consultation(data: dict, user: dict = Depends(require_employee)):
                 "updated_at": now_iso()
             }
             supabase.table("leads").insert(lead_doc).execute()
+        cache_bust_prefix("leads_raw_")
+        cache_bust_prefix("admin_stats_")
             
     return {"status": "success", "id": cid}
 
 @router.get("/admin/consultations")
 def admin_list_consultations(_: dict = Depends(require_admin)):
-    try:
-        res = supabase.table("consultations").select("*").order("created_at", desc=True).execute()
-        return unpack_data(res.data)
-    except Exception:
-        return []
+    return _fetch_consultations_cached()
 
 @router.get("/consultations")
 def list_consultations(_: dict = Depends(require_employee)):
-    try:
-        res = supabase.table("consultations").select("*").order("created_at", desc=True).execute()
-        return unpack_data(res.data)
-    except Exception:
-        return []
+    return _fetch_consultations_cached()
 
 @router.patch("/admin/consultations/{cid}")
 def admin_patch_consultation(cid: str, data: dict, user: dict = Depends(require_admin)):
@@ -83,6 +95,7 @@ def admin_patch_consultation(cid: str, data: dict, user: dict = Depends(require_
         existing = res.data[0].get("data") or {}
         existing.update(data)
         supabase.table("consultations").update({"data": existing}).eq("id", cid).execute()
+        cache_bust("consultations_all")
     return {"status": "success"}
 
 @router.put("/consultations/{cid}")
@@ -93,14 +106,17 @@ def update_consultation(cid: str, data: dict, user: dict = Depends(require_emplo
         data["updated_by"] = user.get("name")
         existing.update(data)
         supabase.table("consultations").update({"data": existing}).eq("id", cid).execute()
+        cache_bust("consultations_all")
     return {"status": "success"}
 
 @router.delete("/admin/consultations/{cid}")
 def admin_delete_consultation(cid: str, user: dict = Depends(require_admin)):
     supabase.table("consultations").delete().eq("id", cid).execute()
+    cache_bust("consultations_all")
     return {"status": "success"}
 
 @router.delete("/consultations/{cid}")
 def delete_consultation(cid: str, user: dict = Depends(require_employee)):
     supabase.table("consultations").delete().eq("id", cid).execute()
+    cache_bust("consultations_all")
     return {"status": "success"}

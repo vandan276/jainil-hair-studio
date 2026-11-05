@@ -9,26 +9,44 @@ const TRANSFORMATION_SETS = [
     after: "/assets/men_after.jpeg",
     beforeLabel: "Before System",
     afterLabel: "JHS Hair System",
-    desc: "Non-surgical breathable hair patch system with natural hairline integration."
+    desc: "Non-surgical breathable hair patch system with seamless frontal hairline integration."
   },
   {
-    id: "women",
-    label: "Women's Hair Ritual",
+    id: "women-crown",
+    label: "Women's Crown Topper",
+    before: "/assets/new_before.jpeg",
+    after: "/assets/new_after.jpeg",
+    beforeLabel: "Crown Thinning",
+    afterLabel: "Silk-Base Topper",
+    desc: "Undetectable silk-base crown integration providing complete scalp coverage with zero tension."
+  },
+  {
+    id: "women-volume",
+    label: "Women's Volume & Styling",
     before: "/assets/before_indian.png",
     after: "/assets/after_indian.png",
-    beforeLabel: "Before Treatment",
-    afterLabel: "Styling & Volume",
-    desc: "Volumizing restoration and artisanal styling in our private luxury suites."
+    beforeLabel: "Before Ritual",
+    afterLabel: "Restored Volume",
+    desc: "Bespoke volumizing restoration and artisanal styling in our private luxury suites."
   }
 ];
 
-export default function BeforeAfterSlider() {
+export default function BeforeAfterSlider({ before: propBefore, after: propAfter, title, subtitle }) {
   const [activeSet, setActiveSet] = useState("men");
   const [position, setPosition] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
   const containerRef = useRef(null);
 
-  const current = TRANSFORMATION_SETS.find(s => s.id === activeSet) || TRANSFORMATION_SETS[0];
+  const matchedSet = TRANSFORMATION_SETS.find(s => s.id === activeSet) || TRANSFORMATION_SETS[0];
+  const current = (propBefore && propAfter) 
+    ? {
+        before: propBefore,
+        after: propAfter,
+        beforeLabel: "Before",
+        afterLabel: "After (JHS)",
+        desc: "Custom non-surgical hair restoration and precision styling."
+      }
+    : matchedSet;
 
   const getNewPosition = (clientX) => {
     if (!containerRef.current) return;
@@ -73,29 +91,37 @@ export default function BeforeAfterSlider() {
           Real Results
         </span>
         <h2 className="font-serif text-3xl sm:text-4xl md:text-5xl font-light text-[#142820] mb-4 leading-tight">
-          Visible Transformations
+          {title || "Visible Transformations"}
         </h2>
         <div className="w-12 h-px bg-[#0F5A3B] mx-auto mb-6" />
         <p className="text-[#556B61] max-w-lg mx-auto text-sm md:text-base font-light leading-relaxed">
-          Slide to reveal the seamless finish. Undetectable hairline integration and natural density restoration.
+          {subtitle || "Slide to reveal the seamless finish. Undetectable hairline integration and natural density restoration."}
         </p>
 
         {/* Tab switchers */}
-        <div className="flex justify-center gap-3 mt-8">
-          {TRANSFORMATION_SETS.map((set) => (
-            <button
-              key={set.id}
-              onClick={() => { setActiveSet(set.id); setPosition(50); }}
-              className={`px-5 py-2.5 rounded-full text-xs font-medium tracking-wider transition-all duration-300 ${
-                activeSet === set.id
-                  ? "bg-[#0F5A3B] text-white shadow-sm"
-                  : "bg-[#F6FAF8] text-[#556B61] hover:text-[#142820] border border-[#E0EBE5]"
-              }`}
-            >
-              {set.label}
-            </button>
-          ))}
-        </div>
+        {(!propBefore || !propAfter) && (
+          <div className="flex flex-wrap justify-center gap-2.5 sm:gap-3 mt-8">
+            {TRANSFORMATION_SETS.map((set) => (
+              <button
+                key={set.id}
+                onClick={() => { setActiveSet(set.id); setPosition(50); }}
+                className={`px-5 py-2.5 rounded-full text-xs font-semibold tracking-wider transition-all duration-300 ${
+                  activeSet === set.id
+                    ? "bg-[#0F5A3B] text-white shadow-md shadow-[#0F5A3B]/20 scale-105"
+                    : "bg-[#F6FAF8] text-[#556B61] hover:text-[#142820] hover:bg-[#E8F3EE] border border-[#E0EBE5]"
+                }`}
+              >
+                {set.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {current.desc && (
+          <p className="text-xs text-[#0F5A3B] font-medium tracking-wide mt-4 italic">
+            ✦ {current.desc}
+          </p>
+        )}
       </div>
 
       {/* Slider Container */}

@@ -3,9 +3,11 @@ import { useNavigate } from "react-router-dom";
 import api from "@/lib/api";
 import { toast } from "sonner";
 import Webcam from "react-webcam";
-import { Users, ShoppingBag, Package, IndianRupee, Trash2, ChevronDown, ChevronUp, Phone, User, Calendar, MessageSquare, Star, Search, Clock, MapPin, X, Plus, FileText, Check, Edit, TrendingUp, Bell, Briefcase, Tag, Scissors, BarChart, Percent, Settings, DollarSign, Printer, Download, Filter, Camera, RefreshCw } from "lucide-react";
+import { Users, ShoppingBag, Package, IndianRupee, Trash2, ChevronDown, ChevronUp, Phone, User, Calendar, MessageSquare, Star, Search, Clock, MapPin, X, Plus, FileText, Check, Edit, TrendingUp, Bell, Briefcase, Tag, Scissors, BarChart, Percent, Settings, DollarSign, Printer, Download, Filter, Camera, RefreshCw, KeyRound, Lock, ShieldCheck } from "lucide-react";
 import ImageUpload from "@/components/ImageUpload";
 import MetaIntegrationPanel from "@/components/MetaIntegrationPanel";
+import ChangeSuperadminPasswordModal from "@/components/ChangeSuperadminPasswordModal";
+import SuperAdminPasswordPanel from "@/components/SuperAdminPasswordPanel";
 import { useLang } from "@/context/LanguageContext";
 import { downloadOrderInvoice, printOrderInvoice, openOrderInvoiceInNewTab } from "@/lib/utils";
 import { useAuth } from "@/context/AuthContext";
@@ -35,6 +37,52 @@ for (let h = 9; h <= 21; h++) {
   TIMES_HALF.push(`${String(h).padStart(2, "0")}:00`);
   TIMES_HALF.push(`${String(h).padStart(2, "0")}:30`);
 }
+
+export const calculateSlabCommission = (amt, slabs, baseRate = 0.05, baseInr = 0, commType = "%") => {
+  if (slabs && Array.isArray(slabs) && slabs.length > 0) {
+    const parsed = slabs
+      .filter(s => s && (s.min_target !== "" || s.max_target !== "" || s.value !== ""))
+      .map(s => ({
+        min: Number(s.min_target || 0),
+        max: s.max_target !== "" && s.max_target !== null && s.max_target !== undefined ? Number(s.max_target) : null,
+        value: Number(s.value || 0),
+        type: s.type || "%"
+      }))
+      .sort((a, b) => a.min - b.min);
+
+    let matched = parsed.find(s => s.max !== null ? (amt >= s.min && amt <= s.max) : amt >= s.min);
+    if (!matched) {
+      matched = parsed.find(s => s.max !== null && (amt >= s.min - 1 && amt <= s.max + 1));
+    }
+    if (!matched && parsed.length > 0 && amt >= parsed[parsed.length - 1].min) {
+      matched = parsed[parsed.length - 1];
+    }
+    if (!matched && parsed.length > 0) {
+      for (let i = 0; i < parsed.length - 1; i++) {
+        if (amt >= parsed[i].min && amt <= parsed[i + 1].min) {
+          matched = parsed[i];
+          break;
+        }
+      }
+    }
+    if (!matched && parsed.length > 0) matched = parsed[0];
+
+    if (matched) {
+      if (matched.type === "₹" || matched.type === "INR") {
+        return Math.round(matched.value * 100) / 100;
+      } else {
+        const r = matched.value > 1 ? matched.value / 100 : matched.value;
+        return Math.round(amt * r * 100) / 100;
+      }
+    }
+  }
+
+  if ((commType === "₹" || commType === "INR") && baseInr > 0) {
+    return Math.round(baseInr * 100) / 100;
+  }
+  const r = baseRate > 1 ? baseRate / 100 : baseRate;
+  return Math.round(amt * r * 100) / 100;
+};
 
 function AdminAppointmentsPage({ services, employees, appointments, branch, onRefresh }) {
   const today = new Date().toISOString().split("T")[0];
@@ -1115,6 +1163,7 @@ export default function Admin() {
   const [servicesDropdownOpen, setServicesDropdownOpen] = useState(false);
   const [hrDropdownOpen, setHrDropdownOpen] = useState(false);
   const [opsDropdownOpen, setOpsDropdownOpen] = useState(false);
+  const [changeSuperadminPasswordModalOpen, setChangeSuperadminPasswordModalOpen] = useState(false);
   const [reportsData, setReportsData] = useState([]);
   const [attendanceLogs, setAttendanceLogs] = useState([]);
   const [branches, setBranches] = useState(["Sama Savli", "Sevasi"]);
@@ -1388,7 +1437,7 @@ export default function Admin() {
   const isReportsActive = tab.startsWith("reports") || tab === "analysis";
   const isServicesActive = ["add-services", "add-packages", "add-membership", "add-coupons", "add-offers"].includes(tab);
   const isHrActive = ["add-staff", "add-providers", "add-salary", "add-attendance", "add-kiosk", "approve-leaves"].includes(tab);
-  const isOpsActive = ["add-expenses", "add-transfers", "add-branches", "add-reminders", "add-software", "add-gallery", "add-assessment", "add-permissions"].includes(tab);
+  const isOpsActive = ["add-expenses", "add-transfers", "add-branches", "add-reminders", "add-software", "add-gallery", "add-assessment", "add-permissions", "change-superadmin-password"].includes(tab);
 
   const closeAllDropdowns = () => {
     setProductsDropdownOpen(false);
@@ -1420,6 +1469,21 @@ export default function Admin() {
             {isSuperAdmin ? "Full multi-branch control, live salon sales monitor, inventory, and staff management." : t("adminSub")}
           </p>
         </div>
+        {isSuperAdmin && (
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              onClick={() => setChangeSuperadminPasswordModalOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-white hover:bg-[#F2F7F4] border border-[#D8E6DF] hover:border-[#0F5A3B] text-gray-800 hover:text-[#0F5A3B] text-xs font-semibold shadow-xs hover:shadow transition-all group shrink-0"
+              title="Change Superadmin Password"
+              id="header-change-superadmin-password"
+            >
+              <div className="w-6 h-6 rounded-lg bg-[#E8F3EE] flex items-center justify-center text-[#0F5A3B] group-hover:bg-[#0F5A3B] group-hover:text-white transition-colors">
+                <KeyRound size={13} />
+              </div>
+              <span>Change Superadmin Password</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="flex gap-2 flex-wrap mb-8 bg-gray-100/80 p-2 rounded-2xl w-full border border-gray-200 shadow-inner relative z-30 items-center">
@@ -1714,7 +1778,8 @@ export default function Admin() {
                   { k: "add-software", label: "Software setting", superOnly: true },
                   { k: "add-gallery", label: "Photo Gallery" },
                   { k: "add-assessment", label: "Self assessment data" },
-                  { k: "add-permissions", label: "Admin Access Control", superOnly: true, border: true }
+                  { k: "add-permissions", label: "Admin Access Control", superOnly: true, border: true },
+                  { k: "change-superadmin-password", label: "Change Superadmin Password", superOnly: true, border: true }
                 ].filter(item => {
                   if (item.superOnly) return isSuperAdmin || canAccess(item.k);
                   return canAccess(item.k);
@@ -1722,14 +1787,22 @@ export default function Admin() {
                   <button
                     key={item.k}
                     onClick={() => {
+                      if (item.k === "change-superadmin-password") {
+                        setChangeSuperadminPasswordModalOpen(true);
+                      }
                       setTab(item.k);
                       closeAllDropdowns();
                     }}
                     className={`w-full px-4 py-2 text-left block transition-colors ${item.border ? "border-t border-gray-100 mt-1" : ""
                       } ${tab === item.k ? "bg-gray-100 font-bold text-gray-900" : "hover:bg-gray-50 text-gray-700"}`}
                   >
-                    {item.label}
-                    {item.superOnly && <span className="ml-1.5 text-[9px] font-bold uppercase tracking-wider text-jainil-gold">Super Admin</span>}
+                    <span className="flex items-center justify-between">
+                      <span>{item.label}</span>
+                      {item.k === "change-superadmin-password" && (
+                        <KeyRound size={13} className="text-[#0F5A3B]" />
+                      )}
+                    </span>
+                    {item.superOnly && item.k !== "change-superadmin-password" && <span className="ml-1.5 text-[9px] font-bold uppercase tracking-wider text-jainil-gold">Super Admin</span>}
                   </button>
                 ))}
               </div>
@@ -2209,6 +2282,17 @@ export default function Admin() {
           onSaved={(newPerms) => setAdminPermissions(newPerms)}
         />
       )}
+
+      {tab === "change-superadmin-password" && isSuperAdmin && (
+        <SuperAdminPasswordPanel user={user} />
+      )}
+
+      {/* Change Superadmin Password Modal */}
+      <ChangeSuperadminPasswordModal
+        isOpen={changeSuperadminPasswordModalOpen}
+        onClose={() => setChangeSuperadminPasswordModalOpen(false)}
+        user={user}
+      />
 
       {/* Product History Modal */}
       {selectedHistoryProduct && (
@@ -3259,12 +3343,85 @@ function DaySummaryPanel({ stats, orders = [], reportsData = [], expenses = [], 
       exclusiveTax += taxExclusive;
 
       // Commissions (Estimated Stylist Payout)
-      o.items?.forEach(it => {
-        const provId = it.service_provider;
-        const emp = employees.find(e => e.id === provId);
-        const rate = emp?.commission_rate !== undefined ? emp.commission_rate : 0.05;
-        totalCommissions += (it.price || 0) * (it.quantity || 1) * rate;
-      });
+      if (o.status !== "cancelled" && o.status !== "refunded") {
+        const orderTopEmpId = o.employee_id || o.stylist_id;
+        o.items?.forEach(it => {
+          const itemProviders = [];
+          if (it.service_provider) itemProviders.push(it.service_provider);
+          if (it.service_provider_2) itemProviders.push(it.service_provider_2);
+          if (Array.isArray(it.extra_providers)) {
+            it.extra_providers.filter(Boolean).forEach(ep => {
+              if (!itemProviders.includes(ep)) itemProviders.push(ep);
+            });
+          }
+          if (itemProviders.length === 0 && orderTopEmpId && orderTopEmpId !== "walkin") {
+            itemProviders.push(orderTopEmpId);
+          }
+
+          itemProviders.forEach(provId => {
+            const emp = employees.find(e => e.id === provId || e.name === provId);
+            if (!emp) return;
+            const qty = Number(it.quantity || it.qty || 1);
+            const unitPrice = Number(it.price || 0);
+            let disc = Number(it.discount || 0);
+            if (it.discount_type === "%") disc = (unitPrice * qty) * (disc / 100);
+            const price = Number(it.line_total) || Math.max(0, (unitPrice * qty) - disc);
+
+            const rawType = (it.type || "").toLowerCase();
+            const isProd = rawType === "product";
+            const isPkg = rawType === "package" || Boolean(it.is_package);
+            const isMem = rawType === "membership" || Boolean(it.is_membership);
+            const isWig = Boolean(it.is_wigfitting_done);
+
+            if (isWig && ((emp.wigfitting_commission_inr || 0) > 0 || (emp.wigfitting_commission_rate || 0) > 0)) {
+              const wInr = Number(emp.wigfitting_commission_inr) || 0;
+              let wRate = Number(emp.wigfitting_commission_rate) || 0;
+              if (wRate > 1) wRate = wRate / 100;
+              totalCommissions += wInr > 0 ? (wInr * qty) : (price * wRate);
+            } else if (isProd) {
+              const pInr = Number(emp.product_commission_inr) || 0;
+              let pRate = emp.product_commission_rate !== undefined ? emp.product_commission_rate : 0.02;
+              if (pRate > 1) pRate = pRate / 100;
+              totalCommissions += pInr > 0 ? (pInr * qty) : (price * pRate);
+            } else if (isPkg) {
+              const pkgInr = Number(emp.package_commission_inr) || 0;
+              let pkgRate = emp.package_commission_rate !== undefined ? emp.package_commission_rate : 0;
+              if (pkgRate > 1) pkgRate = pkgRate / 100;
+              totalCommissions += pkgInr > 0 ? (pkgInr * qty) : (price * pkgRate);
+            } else if (isMem) {
+              const memInr = Number(emp.member_commission_inr) || 0;
+              let memRate = emp.member_commission_rate !== undefined ? emp.member_commission_rate : 0;
+              if (memRate > 1) memRate = memRate / 100;
+              totalCommissions += memInr > 0 ? (memInr * qty) : (price * memRate);
+            } else {
+              const itName = (it.name || "").toLowerCase();
+              const isToken = rawType === "token" || (rawType === "crm" && itName.includes("token")) || itName === "token" || itName.startsWith("token");
+              if (isToken) {
+                // Token payments earn 0 commission
+              } else if (emp.role === "sales" || rawType === "crm" || itName.includes("closure") || itName.includes("converted")) {
+                if (emp.custom_commission_enabled && emp.commission_slabs && emp.commission_slabs.length > 0) {
+                  totalCommissions += calculateSlabCommission(price, emp.commission_slabs, emp.commission_rate, emp.service_commission_inr, emp.commission_type);
+                } else if (emp.commission_type === "₹" && (emp.service_commission_inr > 0 || emp.commission_rate > 0)) {
+                  totalCommissions += Number(emp.service_commission_inr || emp.commission_rate || 0);
+                } else {
+                  let sRate = emp.commission_rate !== undefined ? emp.commission_rate : 0.05;
+                  if (sRate > 1) sRate = sRate / 100;
+                  totalCommissions += price * sRate;
+                }
+              } else {
+                if (emp.custom_commission_enabled && emp.commission_slabs && emp.commission_slabs.length > 0) {
+                  totalCommissions += calculateSlabCommission(price, emp.commission_slabs, emp.commission_rate, emp.service_commission_inr, emp.commission_type);
+                } else {
+                  const sInr = Number(emp.service_commission_inr) || 0;
+                  let sRate = emp.commission_rate !== undefined ? emp.commission_rate : 0.05;
+                  if (sRate > 1) sRate = sRate / 100;
+                  totalCommissions += sInr > 0 ? (sInr * qty) : (price * sRate);
+                }
+              }
+            }
+          });
+        });
+      }
 
       // Collections mode breakdown
       if (o.split_payments && o.split_payments.length > 0) {
@@ -3487,6 +3644,32 @@ function BillingReportsPanel({ orders, employees = [], products = [], services =
 
   const handleEditClick = (o) => {
     navigate("/billing", { state: { editOrder: o } });
+  };
+
+  const shareInvoiceWhatsApp = (order) => {
+    if (!order || !order.id) {
+      toast.error("Invoice ID is missing.");
+      return;
+    }
+    const cleanPhone = (order.phone || "").replace(/[^0-9]/g, "");
+    if (!cleanPhone || cleanPhone.length < 10) {
+      toast.error("Invalid phone number for WhatsApp sharing.");
+      return;
+    }
+    const nameToUse = order.full_name || order.user_name || "Valued Client";
+    const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+    const origin = isLocal ? "https://jainilhairstudio.com" : window.location.origin;
+    const invoiceUrl = `${origin}/api/orders/${order.id}/invoice`;
+    const phoneDigits = cleanPhone.length > 10 && cleanPhone.startsWith("91")
+      ? cleanPhone
+      : (cleanPhone.length > 10 ? cleanPhone : `91${cleanPhone.slice(-10)}`);
+    const msg = `*JAINIL HAIR STUDIO — INVOICE*\n\n` +
+      `Dear ${nameToUse},\n` +
+      `Thank you for choosing Jainil Hair Studio!\n\n` +
+      `📄 *View / Download Your Invoice:* \n${invoiceUrl}\n\n` +
+      `For any queries or assistance, please feel free to reach out to us.\n\n` +
+      `*Jainil Hair Studio*`;
+    window.open(`https://api.whatsapp.com/send?phone=${phoneDigits}&text=${encodeURIComponent(msg)}`, "_blank");
   };
 
   const handleDeleteClick = async (o) => {
@@ -3860,6 +4043,13 @@ function BillingReportsPanel({ orders, employees = [], products = [], services =
                           <Printer size={10} /> Invoice
                         </button>
                         <button
+                          onClick={() => shareInvoiceWhatsApp(o)}
+                          className="flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold uppercase px-2.5 py-1 rounded transition-colors"
+                          title="Share Invoice on WhatsApp"
+                        >
+                          <MessageSquare size={10} /> WhatsApp
+                        </button>
+                        <button
                           onClick={() => handleDeleteClick(o)}
                           className="flex items-center gap-1 bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-bold uppercase px-2.5 py-1 rounded transition-colors"
                         >
@@ -3955,6 +4145,12 @@ function BillingReportsPanel({ orders, employees = [], products = [], services =
                 className="flex-1 flex items-center justify-center gap-2 bg-jainil-gold text-white text-xs font-bold uppercase tracking-wider py-2.5 rounded-lg hover:bg-jainil-gold/90 transition"
               >
                 <Printer size={13} /> Print Invoice
+              </button>
+              <button
+                onClick={() => { shareInvoiceWhatsApp(viewOrder); }}
+                className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 text-white text-xs font-bold uppercase tracking-wider py-2.5 rounded-lg hover:bg-emerald-700 transition"
+              >
+                <MessageSquare size={13} /> WhatsApp
               </button>
               <button onClick={() => setViewOrder(null)} className="px-4 py-2.5 border border-gray-200 rounded-lg text-xs text-gray-500 hover:bg-gray-50 transition">Close</button>
             </div>
@@ -4272,54 +4468,115 @@ function ServiceProviderReportsPanel({ reportsData, employees, orders = [] }) {
   const allTransactions = React.useMemo(() => {
     let txs = [];
     orders.forEach(order => {
+      if (order.status === "cancelled" || order.status === "refunded") return;
       const oDate = order.created_at ? order.created_at.split("T")[0] : "";
       const oPhone = order.phone || order.client_phone || "-";
+      const orderTopEmpId = order.employee_id || order.stylist_id;
+
       if (order.items && Array.isArray(order.items)) {
         order.items.forEach((item, idx) => {
-          if (item.service_provider) {
-            const emp = employees.find(e => e.id === item.service_provider);
-            const empName = emp ? emp.name : "Unknown";
-            const price = (item.price || 0) * (item.quantity || 1);
+          const itemProviders = [];
+          if (item.service_provider) itemProviders.push(item.service_provider);
+          if (item.service_provider_2) itemProviders.push(item.service_provider_2);
+          if (Array.isArray(item.extra_providers)) {
+            item.extra_providers.filter(Boolean).forEach(ep => {
+              if (!itemProviders.includes(ep)) itemProviders.push(ep);
+            });
+          }
+          if (itemProviders.length === 0 && orderTopEmpId && orderTopEmpId !== "walkin") {
+            itemProviders.push(orderTopEmpId);
+          }
 
-            let rate = emp?.commission_rate !== undefined ? emp.commission_rate : 0.05;
-            let fixedInr = emp?.service_commission_inr || 0;
-            let isService = true;
-            if (item.type === "product") {
-              rate = emp?.product_commission_rate !== undefined ? emp.product_commission_rate : 0.02;
-              fixedInr = emp?.product_commission_inr || 0;
-              isService = false;
-            } else if (item.type === "package" || item.is_package) {
-              rate = emp?.package_commission_rate !== undefined ? emp.package_commission_rate : 0;
-              fixedInr = emp?.package_commission_inr || 0;
-              isService = false;
-            } else if (item.type === "membership") {
-              rate = emp?.member_commission_rate !== undefined ? emp.member_commission_rate : 0;
-              fixedInr = emp?.member_commission_inr || 0;
-              isService = false;
-            }
+          itemProviders.forEach((provId, pIdx) => {
+            const emp = employees.find(e => e.id === provId || e.name === provId);
+            const empId = emp ? emp.id : provId;
+            const empName = emp ? emp.name : (item.service_provider_name || provId || "Unknown");
 
-            let commission = fixedInr > 0 ? (fixedInr * (item.quantity || 1)) : (price * rate);
+            const qty = Number(item.quantity || item.qty || 1);
+            const unitPrice = Number(item.price || 0);
+            let disc = Number(item.discount || 0);
+            if (item.discount_type === "%") disc = (unitPrice * qty) * (disc / 100);
+            const price = Number(item.line_total) || Math.max(0, (unitPrice * qty) - disc);
 
-            let typeStr = "Product";
-            if (item.type) {
-              typeStr = item.type.charAt(0).toUpperCase() + item.type.slice(1);
-            } else if (item.is_service) {
-              typeStr = "Service";
-            } else if (item.is_package) {
+            const rawType = (item.type || "").toLowerCase();
+            const isProd = rawType === "product";
+            const isPkg = rawType === "package" || Boolean(item.is_package);
+            const isMem = rawType === "membership" || Boolean(item.is_membership);
+            const isWig = Boolean(item.is_wigfitting_done);
+            const isService = !isProd && !isPkg && !isMem;
+
+            let sRate = emp?.commission_rate !== undefined ? emp.commission_rate : 0.05;
+            if (sRate > 1) sRate = sRate / 100;
+            let pRate = emp?.product_commission_rate !== undefined ? emp.product_commission_rate : 0.02;
+            if (pRate > 1) pRate = pRate / 100;
+            let pkgRate = emp?.package_commission_rate !== undefined ? emp.package_commission_rate : 0;
+            if (pkgRate > 1) pkgRate = pkgRate / 100;
+            let memRate = emp?.member_commission_rate !== undefined ? emp.member_commission_rate : 0;
+            if (memRate > 1) memRate = memRate / 100;
+            let wigRate = emp?.wigfitting_commission_rate !== undefined ? emp.wigfitting_commission_rate : 0;
+            if (wigRate > 1) wigRate = wigRate / 100;
+
+            const sInr = Number(emp?.service_commission_inr) || 0;
+            const pInr = Number(emp?.product_commission_inr) || 0;
+            const pkgInr = Number(emp?.package_commission_inr) || 0;
+            const memInr = Number(emp?.member_commission_inr) || 0;
+            const wigInr = Number(emp?.wigfitting_commission_inr) || 0;
+
+            let commission = 0;
+            let typeStr = "Service";
+
+            if (isWig && (wigInr > 0 || wigRate > 0)) {
+              commission = wigInr > 0 ? (wigInr * qty) : (price * wigRate);
+              typeStr = "Service (Wig Fitting)";
+            } else if (isProd) {
+              commission = pInr > 0 ? (pInr * qty) : (price * pRate);
+              typeStr = "Product";
+            } else if (isPkg) {
+              commission = pkgInr > 0 ? (pkgInr * qty) : (price * pkgRate);
               typeStr = "Package";
+            } else if (isMem) {
+              commission = memInr > 0 ? (memInr * qty) : (price * memRate);
+              typeStr = "Membership";
+            } else {
+              const itName = (item.name || "").toLowerCase();
+              const isToken = rawType === "token" || (rawType === "crm" && itName.includes("token")) || itName === "token" || itName.startsWith("token");
+              if (isToken) {
+                commission = 0;
+                typeStr = "Token (₹0 Comm)";
+              } else if (emp?.role === "sales" || rawType === "crm" || itName.includes("closure") || itName.includes("converted")) {
+                if (emp?.custom_commission_enabled && emp?.commission_slabs && emp?.commission_slabs.length > 0) {
+                  commission = calculateSlabCommission(price, emp.commission_slabs, emp.commission_rate, emp.service_commission_inr, emp.commission_type);
+                } else if (emp?.commission_type === "₹" && (emp?.service_commission_inr > 0 || emp?.commission_rate > 0)) {
+                  commission = Number(emp.service_commission_inr || emp.commission_rate || 0);
+                } else {
+                  commission = price * sRate;
+                }
+                typeStr = "Sales Conversion";
+              } else {
+                if (emp?.custom_commission_enabled && emp?.commission_slabs && emp?.commission_slabs.length > 0) {
+                  commission = calculateSlabCommission(price, emp.commission_slabs, emp.commission_rate, emp.service_commission_inr, emp.commission_type);
+                } else {
+                  commission = sInr > 0 ? (sInr * qty) : (price * sRate);
+                }
+                typeStr = "Service";
+              }
             }
 
             // Apply monthly target logic for service commissions
             if (isService && emp) {
-              const target = emp.monthly_target || 0;
+              const target = Number(emp.monthly_target) || 0;
               if (target > 0) {
-                // Calculate total service amount for this employee across all orders
                 const totalServiceAmount = orders.reduce((sum, o) => {
+                  if (o.status === "cancelled" || o.status === "refunded") return sum;
                   let amt = 0;
                   if (o.items && Array.isArray(o.items)) {
                     o.items.forEach(it => {
-                      if (it.service_provider === emp.id && (!it.type || it.type === "service" || it.is_service)) {
-                        amt += (it.price || 0) * (it.quantity || 1);
+                      const itType = (it.type || "").toLowerCase();
+                      const itIsServ = !["product", "package", "membership"].includes(itType);
+                      const itProv = it.service_provider || o.employee_id || o.stylist_id;
+                      if ((itProv === emp.id || itProv === emp.name) && itIsServ) {
+                        const itQty = Number(it.quantity || it.qty || 1);
+                        amt += (Number(it.price) || 0) * itQty;
                       }
                     });
                   }
@@ -4332,17 +4589,17 @@ function ServiceProviderReportsPanel({ reportsData, employees, orders = [] }) {
             }
 
             txs.push({
-              id: `${order.id}-${idx}`,
+              id: `${order.id}-${idx}-${pIdx}`,
               date: oDate,
-              providerId: item.service_provider,
+              providerId: empId,
               providerName: empName,
               contact: oPhone,
               itemName: `(${typeStr}) ${item.name || "Unknown"}`,
               type: typeStr,
               price: price,
-              commission: commission
+              commission: Math.round(commission * 100) / 100
             });
-          }
+          });
         });
       }
     });
@@ -5783,8 +6040,10 @@ function AdvanceReportsPanel({ stats, orders, employees, expenses, usages, repor
       product_commission: 0,
       total_membership: 0,
       membership_amount: 0,
+      member_commission: 0,
       total_packages: 0,
       package_amount: 0,
+      package_commission: 0,
       actual_amount: 0,
       discount: 0,
       total_amount: 0
@@ -5792,68 +6051,128 @@ function AdvanceReportsPanel({ stats, orders, employees, expenses, usages, repor
   });
 
   filteredOrders.forEach(o => {
-    const empId = o.employee_id || o.stylist_id;
-    if (!empId) return;
+    if (o.status === "cancelled" || o.status === "refunded") return;
+    const orderTopEmpId = o.employee_id || o.stylist_id;
+    const orderEmployeesOnThisBill = new Set();
 
-    if (!employeeSummary[empId]) {
-      employeeSummary[empId] = {
-        id: empId,
-        name: o.employee_name || o.stylist_name || "Unknown Stylist",
-        phone: "",
-        total_clients: 0,
-        total_services: 0,
-        service_amount: 0,
-        service_commission: 0,
-        total_products: 0,
-        product_amount: 0,
-        product_commission: 0,
-        package_commission: 0,
-        member_commission: 0,
-        total_membership: 0,
-        membership_amount: 0,
-        total_packages: 0,
-        package_amount: 0,
-        actual_amount: 0,
-        discount: 0,
-        total_amount: 0
-      };
+    // Fallback for top-level attribution if no items
+    if (!o.items || o.items.length === 0) {
+      if (orderTopEmpId && orderTopEmpId !== "walkin") {
+        const matched = employees.find(e => e.id === orderTopEmpId || e.name === orderTopEmpId);
+        const empId = matched ? matched.id : orderTopEmpId;
+        if (!employeeSummary[empId]) {
+          employeeSummary[empId] = {
+            id: empId,
+            name: matched ? matched.name : (o.employee_name || o.stylist_name || "Unknown Stylist"),
+            phone: matched?.phone || "",
+            total_clients: 0, total_services: 0, service_amount: 0, service_commission: 0,
+            total_products: 0, product_amount: 0, product_commission: 0,
+            total_membership: 0, membership_amount: 0, member_commission: 0,
+            total_packages: 0, package_amount: 0, package_commission: 0,
+            actual_amount: 0, discount: 0, total_amount: 0
+          };
+        }
+        employeeSummary[empId].total_clients += 1;
+        employeeSummary[empId].discount += (o.discount || 0);
+        employeeSummary[empId].total_amount += (o.total || 0);
+      }
+      return;
     }
 
-    const summary = employeeSummary[empId];
-    summary.total_clients += 1;
-    summary.discount += (o.discount || 0);
-    summary.total_amount += (o.total || 0);
-
     o.items?.forEach(it => {
-      const price = (it.price || 0) * (it.quantity || 1);
-      if (it.type === "product") {
-        summary.total_products += (it.quantity || 1);
-        summary.product_amount += price;
-      } else if (it.type === "package") {
-        summary.total_packages += (it.quantity || 1);
-        summary.package_amount += price;
-      } else if (it.type === "membership") {
-        summary.total_membership += (it.quantity || 1);
-        summary.membership_amount += price;
-      } else {
-        summary.total_services += (it.quantity || 1);
-        summary.service_amount += price;
+      const itemProviders = [];
+      if (it.service_provider) itemProviders.push(it.service_provider);
+      if (it.service_provider_2) itemProviders.push(it.service_provider_2);
+      if (Array.isArray(it.extra_providers)) {
+        it.extra_providers.filter(Boolean).forEach(ep => {
+          if (!itemProviders.includes(ep)) itemProviders.push(ep);
+        });
       }
+      if (itemProviders.length === 0 && orderTopEmpId && orderTopEmpId !== "walkin") {
+        itemProviders.push(orderTopEmpId);
+      }
+
+      const qty = Number(it.quantity || it.qty || 1);
+      const unitPrice = Number(it.price || 0);
+      let disc = Number(it.discount || 0);
+      if (it.discount_type === "%") disc = (unitPrice * qty) * (disc / 100);
+      const price = Number(it.line_total) || Math.max(0, (unitPrice * qty) - disc);
+
+      const rawType = (it.type || "").toLowerCase();
+      const isProd = rawType === "product";
+      const isPkg = rawType === "package" || Boolean(it.is_package);
+      const isMem = rawType === "membership" || Boolean(it.is_membership);
+
+      itemProviders.forEach(provId => {
+        const matched = employees.find(e => e.id === provId || e.name === provId);
+        const empId = matched ? matched.id : provId;
+        if (!empId || empId === "walkin") return;
+
+        if (!employeeSummary[empId]) {
+          employeeSummary[empId] = {
+            id: empId,
+            name: matched ? matched.name : (it.service_provider_name || o.employee_name || o.stylist_name || "Unknown Stylist"),
+            phone: matched?.phone || "",
+            total_clients: 0, total_services: 0, service_amount: 0, service_commission: 0,
+            total_products: 0, product_amount: 0, product_commission: 0,
+            total_membership: 0, membership_amount: 0, member_commission: 0,
+            total_packages: 0, package_amount: 0, package_commission: 0,
+            actual_amount: 0, discount: 0, total_amount: 0
+          };
+        }
+
+        const summary = employeeSummary[empId];
+        if (!orderEmployeesOnThisBill.has(empId)) {
+          summary.total_clients += 1;
+          orderEmployeesOnThisBill.add(empId);
+        }
+
+        if (isProd) {
+          summary.total_products += qty;
+          summary.product_amount += price;
+        } else if (isPkg) {
+          summary.total_packages += qty;
+          summary.package_amount += price;
+        } else if (isMem) {
+          summary.total_membership += qty;
+          summary.membership_amount += price;
+        } else {
+          summary.total_services += qty;
+          summary.service_amount += price;
+        }
+      });
     });
+
+    // Attribute discount to participating employees
+    if (orderEmployeesOnThisBill.size > 0 && o.discount) {
+      const discPerEmp = (o.discount || 0) / orderEmployeesOnThisBill.size;
+      orderEmployeesOnThisBill.forEach(empId => {
+        if (employeeSummary[empId]) {
+          employeeSummary[empId].discount += discPerEmp;
+        }
+      });
+    }
   });
 
   const employeeReportRows = Object.values(employeeSummary).map(emp => {
-    const matchedEmp = employees.find(e => e.id === emp.id);
-    const sCommRate = matchedEmp?.commission_rate !== undefined ? matchedEmp.commission_rate : 0.05;
-    const sCommInr = matchedEmp?.service_commission_inr || 0;
-    const pCommRate = matchedEmp?.product_commission_rate !== undefined ? matchedEmp.product_commission_rate : 0.02;
-    const pCommInr = matchedEmp?.product_commission_inr || 0;
-    const pkgCommRate = matchedEmp?.package_commission_rate !== undefined ? matchedEmp.package_commission_rate : 0;
-    const pkgCommInr = matchedEmp?.package_commission_inr || 0;
-    const memCommRate = matchedEmp?.member_commission_rate !== undefined ? matchedEmp.member_commission_rate : 0;
-    const memCommInr = matchedEmp?.member_commission_inr || 0;
+    const matchedEmp = employees.find(e => e.id === emp.id || e.name === emp.name);
+    let sCommRate = matchedEmp?.commission_rate !== undefined ? matchedEmp.commission_rate : 0.05;
+    if (sCommRate > 1) sCommRate = sCommRate / 100;
+    const sCommInr = Number(matchedEmp?.service_commission_inr) || 0;
 
-    const target = matchedEmp?.monthly_target || 0;
+    let pCommRate = matchedEmp?.product_commission_rate !== undefined ? matchedEmp.product_commission_rate : 0.02;
+    if (pCommRate > 1) pCommRate = pCommRate / 100;
+    const pCommInr = Number(matchedEmp?.product_commission_inr) || 0;
+
+    let pkgCommRate = matchedEmp?.package_commission_rate !== undefined ? matchedEmp.package_commission_rate : 0;
+    if (pkgCommRate > 1) pkgCommRate = pkgCommRate / 100;
+    const pkgCommInr = Number(matchedEmp?.package_commission_inr) || 0;
+
+    let memCommRate = matchedEmp?.member_commission_rate !== undefined ? matchedEmp.member_commission_rate : 0;
+    if (memCommRate > 1) memCommRate = memCommRate / 100;
+    const memCommInr = Number(matchedEmp?.member_commission_inr) || 0;
+
+    const target = Number(matchedEmp?.monthly_target) || 0;
 
     if (target > 0 && emp.service_amount < target) {
       emp.service_commission = 0;
@@ -5865,41 +6184,67 @@ function AdvanceReportsPanel({ stats, orders, employees, expenses, usages, repor
     emp.package_commission = pkgCommInr > 0 ? (pkgCommInr * emp.total_packages) : (emp.package_amount * pkgCommRate);
     emp.member_commission = memCommInr > 0 ? (memCommInr * emp.total_membership) : (emp.membership_amount * memCommRate);
     emp.actual_amount = emp.service_amount + emp.product_amount + emp.package_amount + emp.membership_amount;
+    emp.total_amount = Math.max(0, emp.actual_amount - (emp.discount || 0));
 
     return emp;
   });
 
   // 3. JOB CARD REPORT
-  const jobCardOrders = filteredOrders.filter(o => {
-    if (!jobCardProviderId) return true;
-    return (o.employee_id === jobCardProviderId) || (o.stylist_id === jobCardProviderId);
-  });
-
   let jServicesQty = 0; let jServicesPrice = 0;
   let jProductsQty = 0; let jProductsPrice = 0;
   let jPackagesQty = 0; let jPackagesPrice = 0;
   let jMembershipsQty = 0; let jMembershipsPrice = 0;
 
   const serviceListItems = [];
-  jobCardOrders.forEach(o => {
+  filteredOrders.forEach(o => {
+    if (o.status === "cancelled" || o.status === "refunded") return;
+    const orderTopEmpId = o.employee_id || o.stylist_id;
+
     o.items?.forEach(it => {
-      const price = (it.price || 0) * (it.quantity || 1);
-      if (it.type === "product") {
-        jProductsQty += (it.quantity || 1);
+      const itemProviders = [];
+      if (it.service_provider) itemProviders.push(it.service_provider);
+      if (it.service_provider_2) itemProviders.push(it.service_provider_2);
+      if (Array.isArray(it.extra_providers)) {
+        it.extra_providers.filter(Boolean).forEach(ep => {
+          if (!itemProviders.includes(ep)) itemProviders.push(ep);
+        });
+      }
+      if (itemProviders.length === 0 && orderTopEmpId && orderTopEmpId !== "walkin") {
+        itemProviders.push(orderTopEmpId);
+      }
+
+      if (jobCardProviderId) {
+        const matchesProvider = itemProviders.some(p => {
+          if (p === jobCardProviderId) return true;
+          const matched = employees.find(e => e.id === p || e.name === p);
+          return matched && matched.id === jobCardProviderId;
+        });
+        if (!matchesProvider) return;
+      }
+
+      const qty = Number(it.quantity || it.qty || 1);
+      const unitPrice = Number(it.price || 0);
+      let disc = Number(it.discount || 0);
+      if (it.discount_type === "%") disc = (unitPrice * qty) * (disc / 100);
+      const price = Number(it.line_total) || Math.max(0, (unitPrice * qty) - disc);
+
+      const rawType = (it.type || "").toLowerCase();
+      if (rawType === "product") {
+        jProductsQty += qty;
         jProductsPrice += price;
-      } else if (it.type === "package") {
-        jPackagesQty += (it.quantity || 1);
+      } else if (rawType === "package" || it.is_package) {
+        jPackagesQty += qty;
         jPackagesPrice += price;
-      } else if (it.type === "membership") {
-        jMembershipsQty += (it.quantity || 1);
+      } else if (rawType === "membership" || it.is_membership) {
+        jMembershipsQty += qty;
         jMembershipsPrice += price;
       } else {
-        jServicesQty += (it.quantity || 1);
+        jServicesQty += qty;
         jServicesPrice += price;
       }
 
       serviceListItems.push({
-        client: o.full_name || o.user_name || "Walk-In Client",
+        client: o.full_name || o.user_name || o.client_name || "Walk-In Client",
         item: it.name || "Hair Treatment",
         price: price
       });
@@ -12792,16 +13137,25 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
 
   const handleUpdatePayroll = async (uid) => {
     try {
+      const commRateDec = Number(payrollForm.commission_rate) / 100;
       await api.patch(`/admin/employees/${uid}/payroll`, {
         base_salary: Number(payrollForm.base_salary),
-        commission_rate: Number(payrollForm.commission_rate) / 100, // Convert percentage back to decimal
+        commission_rate: commRateDec,
         allowed_weekoffs: payrollForm.allowed_weekoffs ? Number(payrollForm.allowed_weekoffs) : 0
       });
+      try {
+        await api.patch(`/admin/employees/${uid}`, {
+          base_salary: Number(payrollForm.base_salary),
+          commission_rate: commRateDec,
+          allowed_weekoffs: payrollForm.allowed_weekoffs ? Number(payrollForm.allowed_weekoffs) : 0
+        });
+      } catch (e) {}
       toast.success("Payroll configuration updated!");
       setEditingPayroll(null);
       // Refresh payroll data
       const res = await api.get(`/admin/payroll?month=${payrollFilterMonth}`);
       setPayrollData(res.data);
+      if (typeof refresh === "function") refresh();
     } catch (err) {
       toast.error("Failed to update payroll configuration");
     }
@@ -13552,7 +13906,7 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                               <div>
                                 <div className="font-bold flex items-center gap-1.5">
                                   <span>₹{(totalDailyComm || 0).toLocaleString("en-IN")}</span>
-                                  {isService && (
+                                  {(isService || isSales) && (
                                     <button
                                       type="button"
                                       onClick={() => setExpandedDailyCommission(prev => ({ ...prev, [emp.id]: !prev[emp.id] }))}
@@ -13563,7 +13917,15 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                                   )}
                                 </div>
                                 <span className="text-[10px] text-jainil-muted block mt-0.5">
-                                  {isService ? "Paid separately (not in salary)" : "Sales Commission"}
+                                  {isSales ? (
+                                    emp.custom_commission_enabled && emp.commission_slabs && emp.commission_slabs.length > 0
+                                      ? `Target Slabs (${emp.commission_slabs.length} tiers)`
+                                      : emp.commission_type === "₹"
+                                        ? `₹${emp.service_commission_inr || Math.round(emp.commission_rate || 0)} fixed per sale`
+                                        : `${((emp.commission_rate || 0) > 1 ? emp.commission_rate : (emp.commission_rate || 0) * 100).toFixed(0)}% sales comm`
+                                  ) : emp.service_commission_inr > 0 
+                                    ? `₹${emp.service_commission_inr} fixed per service`
+                                    : `${((emp.commission_rate || 0) > 1 ? emp.commission_rate : (emp.commission_rate || 0) * 100).toFixed(0)}% service comm`}
                                 </span>
                               </div>
                             )}
@@ -13572,19 +13934,25 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                           {/* Product Comm */}
                           <td className="px-6 py-4 text-emerald-600 font-serif">
                             ₹{(emp.product_commission || 0).toLocaleString("en-IN")}
-                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">({((emp.product_commission_rate || 0) * 100).toFixed(0)}%)</span>
+                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">
+                              ({emp.product_commission_inr > 0 ? `₹${emp.product_commission_inr}` : `${((emp.product_commission_rate || 0) > 1 ? emp.product_commission_rate : (emp.product_commission_rate || 0) * 100).toFixed(0)}%`})
+                            </span>
                           </td>
 
                           {/* Package Comm */}
                           <td className="px-6 py-4 text-emerald-600 font-serif">
                             ₹{(emp.package_commission || 0).toLocaleString("en-IN")}
-                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">({((emp.package_commission_rate || 0) * 100).toFixed(0)}%)</span>
+                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">
+                              ({emp.package_commission_inr > 0 ? `₹${emp.package_commission_inr}` : `${((emp.package_commission_rate || 0) > 1 ? emp.package_commission_rate : (emp.package_commission_rate || 0) * 100).toFixed(0)}%`})
+                            </span>
                           </td>
 
                           {/* Member Comm */}
                           <td className="px-6 py-4 text-emerald-600 font-serif">
                             ₹{(emp.membership_commission || 0).toLocaleString("en-IN")}
-                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">({((emp.membership_commission_rate || 0) * 100).toFixed(0)}%)</span>
+                            <span className="text-[10px] ml-1.5 text-jainil-muted font-sans">
+                              ({emp.membership_commission_inr > 0 ? `₹${emp.membership_commission_inr}` : `${((emp.membership_commission_rate || 0) > 1 ? emp.membership_commission_rate : (emp.membership_commission_rate || 0) * 100).toFixed(0)}%`})
+                            </span>
                           </td>
 
                           <td className="px-6 py-4">
@@ -13652,9 +14020,10 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                                 <button
                                   onClick={() => {
                                     setEditingPayroll(emp.id);
+                                    const rate = Number(emp.commission_rate) || 0;
                                     setPayrollForm({
                                       base_salary: emp.base_salary,
-                                      commission_rate: emp.commission_rate * 100,
+                                      commission_rate: rate > 1 ? rate : Math.round(rate * 100),
                                       allowed_weekoffs: emp.allowed_weekoffs !== undefined ? emp.allowed_weekoffs : 2
                                     });
                                   }}
@@ -13754,7 +14123,9 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                                             </td>
                                             <td className="px-4 py-3 text-gray-700">
                                               <div className="flex flex-wrap gap-2">
-                                                {(dayItem.items || []).filter(it => it.commission > 0).map((it, itIdx) => (
+                                                {(dayItem.items || []).filter(it => it.commission > 0 || it.is_token || (it.name && it.name.toLowerCase().includes("token"))).map((it, itIdx) => {
+                                                  const isTokenItem = Boolean(it.is_token || (it.name && it.name.toLowerCase().includes("token")));
+                                                  return (
                                                   <span key={itIdx} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-100/90 border border-gray-200 text-xs shadow-xs">
                                                     {it.client_name && (
                                                       <span className="font-bold text-gray-900 bg-white px-1.5 py-0.5 rounded border border-gray-200">
@@ -13765,23 +14136,30 @@ function EmployeeManager({ defaultSubTab = "sales staff", employees = [], refres
                                                     {it.price !== undefined && (
                                                       <span className="text-gray-500 font-mono">₹{it.price.toLocaleString("en-IN")}</span>
                                                     )}
-                                                    <span className="text-emerald-700 font-bold bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                                                      (+₹{it.commission})
-                                                    </span>
+                                                    {isTokenItem ? (
+                                                      <span className="text-amber-800 font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 text-[10px]" title="Token payments earn 0 commission. Commission is credited upon conversion.">
+                                                        Token (₹0 Comm)
+                                                      </span>
+                                                    ) : (
+                                                      <span className="text-emerald-700 font-bold bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                                                        (+₹{it.commission})
+                                                      </span>
+                                                    )}
                                                     {((it.lead_id && it.payment_id) || (it.order_id && it.item_idx !== undefined)) && (
                                                       <button
                                                         type="button"
                                                         onClick={() => handleDeleteCommission(it)}
                                                         className="text-rose-400 hover:text-rose-600 hover:bg-rose-50 p-1 rounded transition-colors ml-0.5"
-                                                        title="Delete this commission record"
+                                                        title="Delete this record"
                                                       >
                                                         <Trash2 size={13} />
                                                       </button>
                                                     )}
                                                   </span>
-                                                ))}
-                                                {(dayItem.items || []).filter(it => it.commission > 0).length === 0 && (
-                                                  <span className="text-gray-400 italic text-[10px] my-auto">No commission items</span>
+                                                  );
+                                                })}
+                                                {(dayItem.items || []).filter(it => it.commission > 0 || it.is_token || (it.name && it.name.toLowerCase().includes("token"))).length === 0 && (
+                                                  <span className="text-gray-400 italic text-[10px] my-auto">No sales/commission items</span>
                                                 )}
                                               </div>
                                             </td>
@@ -15434,9 +15812,9 @@ function SalesStaffPanel({ employees, refresh, t, branches = [] }) {
     commission_type: "%",
     custom_commission_enabled: false,
     commission_slabs: [
-      { min_target: "0", max_target: "15000", value: "5", type: "%" },
-      { min_target: "15001", max_target: "30000", value: "10", type: "%" },
-      { min_target: "30001", max_target: "", value: "15", type: "%" }
+      { min_target: "0", max_target: "15000", value: "350", type: "₹" },
+      { min_target: "15001", max_target: "20000", value: "500", type: "₹" },
+      { min_target: "20001", max_target: "85000", value: "750", type: "₹" }
     ],
     date_of_birth: "", working_hours_from: "10:00", working_hours_to: "19:00",
     base_salary: "", sales_staff_type: "Sales Consultant",
@@ -15462,9 +15840,9 @@ function SalesStaffPanel({ employees, refresh, t, branches = [] }) {
           type: s.type || "%"
         }))
       : [
-          { min_target: "0", max_target: "15000", value: "5", type: "%" },
-          { min_target: "15001", max_target: "30000", value: "10", type: "%" },
-          { min_target: "30001", max_target: "", value: "15", type: "%" }
+          { min_target: "0", max_target: "15000", value: "350", type: "₹" },
+          { min_target: "15001", max_target: "20000", value: "500", type: "₹" },
+          { min_target: "20001", max_target: "85000", value: "750", type: "₹" }
         ];
 
     setForm({

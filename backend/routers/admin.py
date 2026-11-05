@@ -1,9 +1,16 @@
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, EmailStr
 from typing import Optional, List
+import json
 
 from ..db import supabase
-from ..utils import unpack_data, new_id, now_iso, get_current_user, require_admin, require_employee, hash_password
+from ..utils import (
+    unpack_data, new_id, now_iso, get_current_user, require_admin, require_employee, hash_password, verify_password,
+    get_user_leaves, set_user_leaves, get_all_leave_requests, get_leave_request_by_id,
+    insert_leave_request, update_leave_request_status,
+    get_attendance_records, insert_attendance_record, update_attendance_record,
+    cache_get, cache_set, cache_bust
+)
 
 router = APIRouter(tags=["admin"])
 
@@ -18,7 +25,15 @@ class RegisterIn(BaseModel):
     section: Optional[str] = None
     base_salary: Optional[float] = None
     commission_rate: Optional[float] = None
+    service_commission_inr: Optional[float] = None
     product_commission_rate: Optional[float] = None
+    product_commission_inr: Optional[float] = None
+    package_commission_rate: Optional[float] = None
+    package_commission_inr: Optional[float] = None
+    member_commission_rate: Optional[float] = None
+    member_commission_inr: Optional[float] = None
+    wigfitting_commission_rate: Optional[float] = None
+    wigfitting_commission_inr: Optional[float] = None
     working_hours_from: Optional[str] = None
     working_hours_to: Optional[str] = None
     gender: Optional[str] = None
@@ -42,7 +57,15 @@ class EmployeeUpdate(BaseModel):
     is_active: Optional[bool] = None
     base_salary: Optional[float] = None
     commission_rate: Optional[float] = None
+    service_commission_inr: Optional[float] = None
     product_commission_rate: Optional[float] = None
+    product_commission_inr: Optional[float] = None
+    package_commission_rate: Optional[float] = None
+    package_commission_inr: Optional[float] = None
+    member_commission_rate: Optional[float] = None
+    member_commission_inr: Optional[float] = None
+    wigfitting_commission_rate: Optional[float] = None
+    wigfitting_commission_inr: Optional[float] = None
     working_hours_from: Optional[str] = None
     working_hours_to: Optional[str] = None
     gender: Optional[str] = None
@@ -56,24 +79,40 @@ class EmployeeUpdate(BaseModel):
 
 @router.get("/admin/employees")
 def list_employees(user: dict = Depends(require_employee)):
+    cached = cache_get("employees_list")
+    if cached is not None:
+        return [dict(e) for e in cached]
+
     res = supabase.table("users").select("*").execute()
-    employees = res.data
+    employees = res.data or []
     
     # Fetch all employee metadata from settings
     meta_res = supabase.table("settings").select("*").like("id", "emp_meta_%").execute()
-    meta_map = {m["id"].replace("emp_meta_", ""): m.get("data", {}) for m in meta_res.data}
+    meta_map = {}
+    for m in (meta_res.data or []):
+        mid = str(m.get("id", "")).replace("emp_meta_", "").strip()
+        mdata = m.get("data")
+        if isinstance(mdata, str):
+            try:
+                mdata = json.loads(mdata)
+            except Exception:
+                mdata = {}
+        if isinstance(mdata, dict):
+            meta_map[mid] = mdata
     
     for emp in employees:
         emp.pop("password_hash", None)
+        emp_id = str(emp.get("id", "")).strip()
         # Merge metadata
-        if emp["id"] in meta_map:
-            emp.update(meta_map[emp["id"]])
+        if emp_id in meta_map:
+            emp.update(meta_map[emp_id])
             
-    return employees
+    cache_set("employees_list", employees, ttl=60)
+    return [dict(e) for e in employees]
 
 @router.post("/admin/employees")
 def create_employee(data: RegisterIn, user: dict = Depends(require_admin)):
-    email = data.email.lower()
+    email = data.email.lower().strip()
     res = supabase.table("users").select("id").eq("email", email).execute()
     if res.data:
         raise HTTPException(400, "Email already exists")
@@ -99,17 +138,23 @@ def create_employee(data: RegisterIn, user: dict = Depends(require_admin)):
             meta_fields[key] = value
             
     if meta_fields:
-        supabase.table("settings").insert({"id": f"emp_meta_{uid}", "data": meta_fields}).execute()
+        clean_uid = str(uid).strip()
+        supabase.table("settings").insert({"id": f"emp_meta_{clean_uid}", "data": meta_fields, "updated_at": now_iso()}).execute()
         
     user_doc.pop("password_hash", None)
     user_doc.update(meta_fields)
+    cache_bust("employees_list")
     return user_doc
 
 @router.patch("/admin/employees/{uid}")
 def update_employee(uid: str, data: EmployeeUpdate, user: dict = Depends(require_admin)):
-    res = supabase.table("users").select("id").eq("id", uid).execute()
+    clean_uid = str(uid).strip()
+    res = supabase.table("users").select("id").eq("id", clean_uid).execute()
     if not res.data:
-        raise HTTPException(404, "Employee not found")
+        res = supabase.table("users").select("id").eq("id", uid).execute()
+        if not res.data:
+            raise HTTPException(404, "Employee not found")
+        clean_uid = str(res.data[0]["id"]).strip()
         
     update_data = {"updated_at": now_iso()}
     meta_fields = {}
@@ -126,27 +171,112 @@ def update_employee(uid: str, data: EmployeeUpdate, user: dict = Depends(require
             meta_fields[key] = value
             
     if len(update_data) > 1:
-        supabase.table("users").update(update_data).eq("id", uid).execute()
+        supabase.table("users").update(update_data).eq("id", clean_uid).execute()
         
     if meta_fields:
         # Check if meta doc exists
-        meta_res = supabase.table("settings").select("id,data").eq("id", f"emp_meta_{uid}").execute()
+        meta_res = supabase.table("settings").select("id,data").eq("id", f"emp_meta_{clean_uid}").execute()
         if meta_res.data:
-            existing_meta = meta_res.data[0].get("data", {})
+            existing_meta = meta_res.data[0].get("data")
+            if isinstance(existing_meta, str):
+                try:
+                    existing_meta = json.loads(existing_meta)
+                except Exception:
+                    existing_meta = {}
+            elif not isinstance(existing_meta, dict):
+                existing_meta = {}
             existing_meta.update(meta_fields)
-            supabase.table("settings").update({"data": existing_meta}).eq("id", f"emp_meta_{uid}").execute()
+            supabase.table("settings").update({"data": existing_meta, "updated_at": now_iso()}).eq("id", f"emp_meta_{clean_uid}").execute()
         else:
-            supabase.table("settings").insert({"id": f"emp_meta_{uid}", "data": meta_fields}).execute()
+            supabase.table("settings").insert({"id": f"emp_meta_{clean_uid}", "data": meta_fields, "updated_at": now_iso()}).execute()
             
+    cache_bust("employees_list")
+    cache_bust(f"user_auth_{clean_uid}")
     return {"ok": True}
 
+class AdminLeaveRequestIn(BaseModel):
+    employee_id: str
+    date: str
+
 @router.get("/admin/leaves")
-def admin_list_leaves(_: dict = Depends(require_admin)):
+def admin_list_leaves(admin: dict = Depends(require_admin)):
     try:
-        res = supabase.table("leave_requests").select("*").order("created_at", desc=True).execute()
-        return unpack_data(res.data)
-    except:
+        requests = get_all_leave_requests()
+        is_super = admin.get("role") == "super_admin"
+        branch = (admin.get("branch") or "").strip().lower()
+        if not is_super and branch:
+            requests = [
+                r for r in requests
+                if not r.get("branch") or (r.get("branch") or "").strip().lower() == branch
+            ]
+        return requests
+    except Exception as e:
+        print(f"Error in admin_list_leaves: {e}")
         return []
+
+@router.post("/admin/leaves/request")
+def admin_create_leave_request(body: AdminLeaveRequestIn, admin: dict = Depends(require_admin)):
+    emp_res = supabase.table("users").select("id,name,branch").eq("id", body.employee_id).execute()
+    emp = emp_res.data[0] if emp_res.data else {}
+    emp_name = emp.get("name") or "Employee"
+    emp_branch = emp.get("branch") or admin.get("branch") or "Baroda"
+    
+    is_super = admin.get("role") == "super_admin"
+    status = "approved" if is_super else "branch_approved"
+    
+    req_doc = {
+        "id": new_id(),
+        "user_id": str(body.employee_id),
+        "user_name": emp_name,
+        "branch": emp_branch,
+        "date": body.date,
+        "status": status,
+        "created_at": now_iso(),
+        "updated_at": now_iso()
+    }
+    insert_leave_request(req_doc)
+    if status == "approved":
+        curr = get_user_leaves(str(body.employee_id))
+        if body.date not in curr:
+            curr.append(body.date)
+            set_user_leaves(str(body.employee_id), curr)
+    return {"ok": True, "request": req_doc}
+
+@router.post("/admin/leaves/{rid}/approve")
+def admin_approve_leave(rid: str, admin: dict = Depends(require_admin)):
+    req = get_leave_request_by_id(rid)
+    if not req:
+        raise HTTPException(404, "Leave request not found")
+        
+    is_super = admin.get("role") == "super_admin"
+    new_status = "approved" if is_super else "branch_approved"
+    update_leave_request_status(rid, new_status)
+    
+    if new_status == "approved":
+        uid = str(req.get("user_id") or "")
+        date_str = req.get("date")
+        if uid and date_str:
+            curr = get_user_leaves(uid)
+            if date_str not in curr:
+                curr.append(date_str)
+                set_user_leaves(uid, curr)
+    return {"ok": True, "status": new_status}
+
+@router.post("/admin/leaves/{rid}/reject")
+def admin_reject_leave(rid: str, admin: dict = Depends(require_admin)):
+    req = get_leave_request_by_id(rid)
+    if not req:
+        raise HTTPException(404, "Leave request not found")
+        
+    update_leave_request_status(rid, "rejected")
+    uid = str(req.get("user_id") or "")
+    date_str = req.get("date")
+    if uid and date_str:
+        curr = get_user_leaves(uid)
+        if date_str in curr:
+            curr = [d for d in curr if d != date_str]
+            set_user_leaves(uid, curr)
+    return {"ok": True, "status": "rejected"}
 
 @router.get("/admin/appointments")
 def admin_appointments(_: dict = Depends(require_admin)):
@@ -179,55 +309,49 @@ def admin_coupons(_: dict = Depends(require_admin)):
 @router.get("/admin/attendance")
 def admin_attendance(_: dict = Depends(require_admin)):
     try:
-        return unpack_data(supabase.table("attendance").select("*").execute().data)
-    except:
+        return get_attendance_records()
+    except Exception as e:
+        print(f"Error in admin_attendance: {e}")
         return []
 
 
 @router.patch("/admin/leaves/{rid}/status")
 def admin_update_leave_status(rid: str, data: dict, user: dict = Depends(require_admin)):
     status = data.get("status")
-    if status not in ["approved", "rejected"]:
-        raise HTTPException(400, "Status must be 'approved' or 'rejected'")
+    if status not in ["approved", "rejected", "branch_approved", "super_approved", "pending"]:
+        raise HTTPException(400, "Invalid status")
         
-    res = supabase.table("leave_requests").select("*").eq("id", rid).execute()
-    if not res.data:
+    req = get_leave_request_by_id(rid)
+    if not req:
         raise HTTPException(404, "Leave request not found")
         
-    req = res.data[0]
-    
-    # Update request status
-    supabase.table("leave_requests").update({
-        "status": status, 
-        "updated_at": now_iso()
-    }).eq("id", rid).execute()
-    
-    # If approved, add the date to the user's official leaves array
-    if status == "approved":
-        user_res = supabase.table("users").select("leaves").eq("id", req["user_id"]).execute()
-        if user_res.data:
-            leaves = user_res.data[0].get("leaves") or []
-            if req["date"] not in leaves:
-                leaves.append(req["date"])
-                supabase.table("users").update({"leaves": leaves}).eq("id", req["user_id"]).execute()
-                
-    # If rejected, remove from official leaves array if present
-    if status == "rejected":
-        user_res = supabase.table("users").select("leaves").eq("id", req["user_id"]).execute()
-        if user_res.data:
-            leaves = user_res.data[0].get("leaves") or []
-            if req["date"] in leaves:
-                leaves = [d for d in leaves if d != req["date"]]
-                supabase.table("users").update({"leaves": leaves}).eq("id", req["user_id"]).execute()
+    update_leave_request_status(rid, status)
+    uid = str(req.get("user_id") or "")
+    date_str = req.get("date")
+    if uid and date_str:
+        if status == "approved":
+            curr = get_user_leaves(uid)
+            if date_str not in curr:
+                curr.append(date_str)
+                set_user_leaves(uid, curr)
+        elif status in ["rejected", "pending"]:
+            curr = get_user_leaves(uid)
+            if date_str in curr:
+                curr = [d for d in curr if d != date_str]
+                set_user_leaves(uid, curr)
                 
     return {"ok": True, "status": status}
 
 @router.get("/admin/clients/segmentation")
 def get_clients_segmentation(user: dict = Depends(require_employee)):
+    cached = cache_get("clients_segmentation")
+    if cached is not None:
+        return cached
+
     # 1. Fetch all orders to map by phone
     orders_res = supabase.table("orders").select("phone,created_at").execute()
     phone_to_orders = {}
-    for od in orders_res.data:
+    for od in (orders_res.data or []):
         phone = od.get("phone") or ""
         if phone:
             phone_clean = "".join(filter(str.isdigit, phone))
@@ -251,7 +375,7 @@ def get_clients_segmentation(user: dict = Depends(require_employee)):
     import datetime
     today_date = datetime.datetime.now(datetime.timezone.utc)
 
-    for ld in leads_res.data:
+    for ld in (leads_res.data or []):
         phone = ld.get("phone") or ""
         phone_clean = "".join(filter(str.isdigit, phone))
         phone_key = phone_clean[-10:] if len(phone_clean) >= 10 else None
@@ -297,6 +421,7 @@ def get_clients_segmentation(user: dict = Depends(require_employee)):
                 except Exception:
                     pass
 
+    cache_set("clients_segmentation", segments, ttl=60)
     return segments
 
 @router.get("/admin/branches")
@@ -324,11 +449,18 @@ def create_branch(data: dict, user: dict = Depends(require_admin)):
 
 @router.get("/admin/permissions")
 def admin_permissions(_: dict = Depends(require_admin)):
+    cached = cache_get("admin_permissions")
+    if cached is not None:
+        return cached
     try:
         res = supabase.table("settings").select("data").eq("id", "admin_permissions").execute()
         if res.data:
-            return res.data[0].get("data")
-        return {"allowed_tabs": "__ALL__"}
+            val = res.data[0].get("data")
+            cache_set("admin_permissions", val, ttl=120)
+            return val
+        default_val = {"allowed_tabs": "__ALL__"}
+        cache_set("admin_permissions", default_val, ttl=120)
+        return default_val
     except Exception as e:
         print("Error fetching permissions:", e)
         return {"allowed_tabs": "__ALL__"}
@@ -342,8 +474,10 @@ def set_admin_permissions(data: dict, user: dict = Depends(require_admin)):
             supabase.table("settings").update({"data": data}).eq("id", "admin_permissions").execute()
         else:
             supabase.table("settings").insert({"id": "admin_permissions", "data": data}).execute()
+        cache_set("admin_permissions", data, ttl=120)
         return {"ok": True}
     except Exception as e:
+        cache_bust("admin_permissions")
         print("Error setting permissions:", e)
         raise HTTPException(500, "Internal Server Error")
 from datetime import datetime
@@ -385,20 +519,20 @@ def kiosk_attendance(data: KioskAttendanceIn, user: dict = Depends(require_admin
                 is_late = True
 
     # Find existing attendance
-    docs = supabase.table("attendance").select("*").contains("data", {"user_id": data.user_id, "date": today}).execute()
+    existing_records = get_attendance_records(user_id=data.user_id, date_str=today)
     
     if data.is_checkout:
-        if not docs.data:
+        if not existing_records:
             raise HTTPException(400, "Cannot checkout without check-in")
-        record = docs.data[0]
-        att_data = record.get("data", {})
-        att_data["checkout_time"] = time_str
-        att_data["checkout_photo"] = data.photo_base64
-        
-        supabase.table("attendance").update({"data": att_data}).eq("id", record["id"]).execute()
+        record = existing_records[0]
+        update_fields = {
+            "checkout_time": time_str,
+            "checkout_photo": data.photo_base64
+        }
+        update_attendance_record(record["id"], update_fields)
         return {"ok": True, "message": "Checkout recorded"}
     else:
-        if docs.data:
+        if existing_records:
             raise HTTPException(400, "Already checked in today")
             
         aid = new_id()
@@ -406,15 +540,19 @@ def kiosk_attendance(data: KioskAttendanceIn, user: dict = Depends(require_admin
             "id": aid,
             "user_id": data.user_id,
             "user_name": emp.get("name"),
+            "role": emp.get("role") or "staff",
+            "branch": emp.get("branch") or "Baroda",
             "date": today,
             "time": time_str,
             "status": "present",
             "is_late": is_late,
             "checkin_photo": data.photo_base64,
             "latitude": data.latitude,
-            "longitude": data.longitude
+            "longitude": data.longitude,
+            "created_at": now_iso(),
+            "updated_at": now_iso()
         }
-        supabase.table("attendance").insert({"id": aid, "data": att_data}).execute()
+        insert_attendance_record(att_data)
         
         msg = "Check-in successful!"
         if is_late:
@@ -490,3 +628,75 @@ def export_clients(user: dict = Depends(require_admin)):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def is_super_admin_user(user: dict) -> bool:
+    if not user:
+        return False
+    role = str(user.get("role") or "").lower().strip()
+    email = str(user.get("email") or "").lower().strip()
+    if role == "super_admin" or user.get("is_super_admin") is True:
+        return True
+    if email in ["superadmin@jainil.com", "superadmin@jainilhairsaloon.com"] or email.startswith("superadmin@"):
+        return True
+    return False
+
+
+class ChangeSuperadminPasswordIn(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
+    confirm_password: Optional[str] = None
+    target_email: Optional[str] = None
+
+
+@router.post("/admin/change-superadmin-password")
+def change_superadmin_password(data: ChangeSuperadminPasswordIn, current_user: dict = Depends(require_admin)):
+    if not is_super_admin_user(current_user):
+        raise HTTPException(status_code=403, detail="Access denied: Only Super Admin can change the Super Admin password.")
+
+    new_pwd = (data.new_password or "").strip()
+    if len(new_pwd) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters long.")
+
+    if data.confirm_password is not None and data.confirm_password.strip() != new_pwd:
+        raise HTTPException(status_code=400, detail="New password and confirm password do not match.")
+
+    caller_email = str(current_user.get("email") or "").lower().strip()
+    target_email = data.target_email.lower().strip() if data.target_email else caller_email
+
+    # Find the target user in supabase users table
+    res = supabase.table("users").select("id, email, password_hash, role").eq("email", target_email).limit(1).execute()
+    if not res.data:
+        caller_id = str(current_user.get("id") or "").strip()
+        res = supabase.table("users").select("id, email, password_hash, role").eq("id", caller_id).limit(1).execute()
+        if not res.data:
+            raise HTTPException(status_code=404, detail=f"Super Admin account '{target_email}' not found.")
+
+    target_user = res.data[0]
+    target_uid = str(target_user["id"]).strip()
+    current_hash = target_user.get("password_hash")
+
+    # If modifying own account and current_hash exists, verify current password
+    if target_email == caller_email and current_hash:
+        if not data.current_password:
+            raise HTTPException(status_code=400, detail="Current password is required to update your password.")
+        if not verify_password(data.current_password, current_hash):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    elif data.current_password and current_hash:
+        if not verify_password(data.current_password, current_hash):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+
+    # Prevent identical password
+    if current_hash and verify_password(new_pwd, current_hash):
+        raise HTTPException(status_code=400, detail="New password must be different from the current password.")
+
+    new_hash = hash_password(new_pwd)
+    supabase.table("users").update({
+        "password_hash": new_hash,
+        "updated_at": now_iso()
+    }).eq("id", target_uid).execute()
+
+    cache_bust(f"user_auth_{target_uid}")
+    cache_bust("employees_list")
+    return {"ok": True, "message": "Super Admin password updated successfully."}
+

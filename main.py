@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import os
 
 # Import routers from the new Supabase architecture
-from backend.routers import auth, leads, products, orders, admin, reports, admin_dashboard, consultations, webhooks
+from backend.routers import auth, leads, products, orders, admin, reports, admin_dashboard, consultations, webhooks, attendance
 
 app = FastAPI(title="Jainil Hair Studio API (Supabase Edition)")
 
@@ -32,10 +32,17 @@ api.include_router(admin.router)
 api.include_router(reports.router)
 api.include_router(admin_dashboard.router)
 api.include_router(consultations.router)
+api.include_router(attendance.router)
 app.include_router(webhooks.router)
 
 # Mount the api router to the main app
 app.include_router(api)
+
+# Also expose invoice route directly at root level for universal URL compatibility
+@app.get("/orders/{oid}/invoice")
+def root_order_invoice(oid: str, download: bool = False):
+    return orders.download_invoice(oid=oid, download=download)
+
 
 
 
