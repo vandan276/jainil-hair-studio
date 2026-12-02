@@ -20,13 +20,18 @@ export default function Navbar() {
   const { lang, setLang, t } = useLang();
   const [open, setOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [overHero, setOverHero] = useState(true);
   const [langOpen, setLangOpen] = useState(false);
   const nav = useNavigate();
   const location = useLocation();
   const langRef = useRef(null);
 
   useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 20);
+    const onScroll = () => {
+      setScrolled(window.scrollY > 20);
+      // the landing hero is 260vh tall; stay transparent until it is nearly gone
+      setOverHero(window.scrollY < window.innerHeight * 2.5);
+    };
     onScroll();
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
@@ -47,6 +52,8 @@ export default function Navbar() {
   useEffect(() => {
     setOpen(false);
   }, [location.pathname]);
+
+  const clearNav = location.pathname === "/" && overHero && !open;
 
   const isStaff = user && ["admin", "sales", "service", "employee", "receptionist"].includes(user.role);
 
@@ -75,7 +82,7 @@ export default function Navbar() {
   ] : [];
 
   return (
-    <header className="fixed top-0 left-0 right-0 z-50">
+    <header className={`fixed top-0 left-0 right-0 z-50 ${clearNav ? "nav-clear" : ""}`}>
       {/* Top subtle announcement/studio branch bar */}
       <div className="bg-[#0F5A3B] text-white text-[11px] py-1 px-4 sm:px-6 hidden md:block">
         <div className="max-w-[1500px] mx-auto flex items-center justify-between font-light tracking-wide">
@@ -106,6 +113,7 @@ export default function Navbar() {
 
       {/* Main Glassmorphism Navigation Bar */}
       <div 
+        style={{ backgroundColor: clearNav ? "transparent" : "rgba(255, 255, 255, 0.97)" }}
         className={`transition-all duration-300 ${
           scrolled 
             ? "bg-[#FAFDFB]/95 backdrop-blur-md border-b border-[#E0EBE5] shadow-[0_4px_20px_-4px_rgba(15,90,59,0.08)] py-2 sm:py-2.5" 
@@ -227,13 +235,14 @@ export default function Navbar() {
                   href={user.role === "admin" ? "/admin" : (user.role === "sales" ? "/sales-panel" : (user.role === "service" ? "/service-panel" : (user.role === "receptionist" ? "/receptionist-panel" : "/dashboard")))} 
                   className="flex items-center gap-1.5 text-[11px] uppercase tracking-[0.14em] font-semibold text-[#0F5A3B] bg-[#E8F3EE] hover:bg-[#D5E6DE] border border-[#0F5A3B]/20 px-3 py-1.5 rounded-full transition-colors" 
                   data-testid="nav-dashboard"
+                  aria-label="My dashboard"
                 >
                   <User size={13} className="text-[#0F5A3B]" /> 
-                  <span>{user.role === "admin" ? "Admin" : (user.role === "sales" ? "Sales" : (user.role === "service" ? "Service" : (user.role === "receptionist" ? "Reception" : "Dashboard")))}</span>
+                  <span className="desktop-only">{user.role === "admin" ? "Admin" : (user.role === "sales" ? "Sales" : (user.role === "service" ? "Service" : (user.role === "receptionist" ? "Reception" : "Dashboard")))}</span>
                 </a>
                 <button 
                   onClick={() => { logout(); nav("/"); }} 
-                  className="p-1.5 rounded-full text-rose-500 hover:bg-rose-50 border border-rose-200 transition-all" 
+                  className="desktop-only p-1.5 rounded-full text-rose-500 hover:bg-rose-50 border border-rose-200 transition-all" 
                   title="Logout"
                   data-testid="nav-logout"
                 >
@@ -245,9 +254,10 @@ export default function Navbar() {
                 to="/login" 
                 className="flex items-center gap-1.5 text-[11px] uppercase tracking-[0.16em] font-semibold text-[#142820] hover:text-[#0F5A3B] bg-white hover:bg-[#E8F3EE] border border-[#D8E6DF] hover:border-[#0F5A3B] px-3.5 py-1.5 rounded-full shadow-2xs transition-all" 
                 data-testid="nav-login"
+                aria-label="Login"
               >
                 <User size={14} className="text-[#0F5A3B]" />
-                <span>Login</span>
+                <span className="desktop-only">Login</span>
               </Link>
             )}
 
@@ -258,8 +268,8 @@ export default function Navbar() {
               data-testid="nav-book-button"
             >
               <Calendar size={13} />
-              <span className="hidden xs:inline">Book</span>
-              <span>Appointment</span>
+              <span className="mobile-only">Book</span>
+              <span className="desktop-only">Appointment</span>
             </Link>
 
             {/* Mobile Menu Toggle Button */}

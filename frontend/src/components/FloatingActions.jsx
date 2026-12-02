@@ -67,7 +67,7 @@ export default function FloatingActions() {
         href={INSTA_URL}
         target="_blank"
         rel="noopener noreferrer"
-        className="pointer-events-auto w-14 h-14 rounded-full bg-gradient-to-tr from-[#f9ce34] via-[#ee2a7b] to-[#6228d7] text-white shadow-lg flex items-center justify-center transition-all hover:scale-110 active:scale-95 group"
+        className="desktop-only flex pointer-events-auto w-14 h-14 rounded-full bg-gradient-to-tr from-[#f9ce34] via-[#ee2a7b] to-[#6228d7] text-white shadow-lg items-center justify-center transition-all hover:scale-110 active:scale-95 group"
       >
         <Instagram size={28} />
       </a>
@@ -75,13 +75,14 @@ export default function FloatingActions() {
       {/* 3. EXPERT CONSULTATION WIDGET (NOW AT BOTTOM) */}
       <button 
         onClick={consultExpert}
+        aria-label="Consult expert"
         className="pointer-events-auto group flex items-center gap-3 bg-jainil-gold text-white px-6 py-3 rounded-full shadow-2xl hover:scale-105 active:scale-95 transition-all duration-300 border border-white/20"
       >
         <div className="relative">
           <Video size={20} className="drop-shadow-md" />
           <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-400 rounded-full animate-ping"></span>
         </div>
-        <span className="text-[10px] uppercase tracking-[0.2em] font-bold">Consult Expert</span>
+        <span className="desktop-only text-[10px] uppercase tracking-[0.2em] font-bold">Consult Expert</span>
       </button>
 
       <ConsultationModal 

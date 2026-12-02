@@ -1,1 +1,26 @@
-/* App.css cleared - all styles in index.css */
+/* Responsive helpers: src/index.css is a prebuilt Tailwind bundle without these variants */
+@media (max-width: 639.98px) {
+  .desktop-only { display: none !important; }
+}
+@media (min-width: 640px) {
+  .mobile-only { display: none !important; }
+}
+
+/* Navbar laid over the landing hero */
+.nav-clear > div { border-color: transparent !important; box-shadow: none !important; backdrop-filter: none !important; }
+.nav-clear > div:first-child { background: rgba(10, 6, 4, 0.45) !important; }
+.nav-clear > div:last-child { background-image: linear-gradient(rgba(10, 6, 4, 0.72), transparent); }
+.nav-clear img { filter: brightness(0) invert(1); }
+.nav-clear a,
+.nav-clear button,
+.nav-clear span,
+.nav-clear svg { color: #fff !important; }
+.nav-clear nav a,
+.nav-clear nav a span,
+.nav-clear [data-testid="nav-login"],
+.nav-clear [data-testid="nav-dashboard"],
+.nav-clear [data-testid="nav-logout"] { background: transparent !important; }
+.nav-clear [data-testid="nav-login"],
+.nav-clear [data-testid="nav-dashboard"],
+.nav-clear [data-testid="nav-logout"] { border-color: rgba(255, 255, 255, 0.4) !important; }
+.nav-clear [data-testid="lang-dropdown"] * { color: #142820 !important; }
